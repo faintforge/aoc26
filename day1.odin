@@ -13,10 +13,7 @@ Entry :: struct {
 
 main :: proc() {
     // data, err := os.read_entire_file("day1-input-example.txt", context.allocator)
-    data, err := os.read_entire_file("day1-input.txt", context.allocator)
-    if err != nil {
-        os.exit(1)
-    }
+    data := os.read_entire_file("day1-input.txt", context.allocator) or_else os.exit(1)
     defer delete(data, context.allocator)
 
     id_map := make(map[int]int)
@@ -24,10 +21,7 @@ main :: proc() {
 
     it := string(data)
     for line in strings.split_lines_iterator(&it) {
-        val, err := strconv.parse_int(line, 10)
-        if err != true {
-            os.exit(1)
-        }
+        val := strconv.parse_int(line, 10) or_else os.exit(1)
         id_map[val] += 1
     }
 
@@ -43,7 +37,7 @@ main :: proc() {
 
     part1 := 1
     part2 := 1
-    for i in 0..<3 {
+    #unroll for i in 0..<3 {
         part1 *= entries[i].key
         part2 *= entries[len(entries) - i - 1].key
     }
