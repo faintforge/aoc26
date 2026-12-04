@@ -85,11 +85,16 @@ find_shortest_sequence :: proc(barcode: string) -> string {
         buf[i] = pool[0]
     }
 
+    checked_count := 0
     for len(buf) <= upper_bound {
         seq := string(buf[:])
-        // log.debugf("Trying: %v", seq)
         if does_sequence_satisfy_constraints(barcode, seq) {
             return seq
+        }
+
+        checked_count += 1
+        if checked_count % 1000000 == 0 {
+            log.infof("Checked %v sequences", checked_count)
         }
 
         outer: for i := len(buf)-1; i >= 0; i -= 1 {
@@ -137,19 +142,7 @@ do_barcodes_match :: proc(mangled: string, constructed: string) -> bool {
     return true
 }
 
-main :: proc() {
-    context.logger = log.create_console_logger()
-
-    tracker: mem.Tracking_Allocator
-    mem.tracking_allocator_init(&tracker, context.allocator)
-    defer mem.tracking_allocator_destroy(&tracker)
-    context.allocator = mem.tracking_allocator(&tracker)
-    defer {
-        for _, leak in tracker.allocation_map {
-            fmt.printf("%v leaked %m\n", leak.location, leak.size)
-        }
-    }
-
+part1 :: proc() {
     content, _ := os.read_entire_file("day4-input.txt", context.allocator)
     defer delete(content)
     accum := 0
@@ -161,6 +154,83 @@ main :: proc() {
         delete(seq)
     }
     fmt.printfln("Part 1: %v", accum)
+}
+
+find_lower_bound :: proc(barcode: string) -> int {
+    log.debugf("Barcode: %v", barcode)
+    outer: for period in 1..=len(barcode) {
+        log.debugf("Checking period %v", period)
+        for offset in 0..<period {
+            // if offset+period >= len(barcode) {
+            //     break
+            // }
+
+            needed_color: u8 = '?'
+            for i := 0; i < len(barcode); i += period {
+                if i+offset+period >= len(barcode) {
+                    break
+                }
+
+                curr := barcode[i+offset]
+                if curr != '?' {
+                    needed_color = curr
+                }
+
+                next := barcode[i+offset+period]
+                if needed_color != '?' && next != '?' && next != needed_color {
+                    continue outer
+                }
+            }
+        }
+        return period
+    }
+
+    unreachable()
+}
+
+part1_fast :: proc() {
+    content, _ := os.read_entire_file("day4-input.txt", context.allocator)
+    defer delete(content)
+    accum := 0
+    input := string(content)
+    for barcode in strings.split_lines_iterator(&input) {
+        accum += find_lower_bound(barcode)
+    }
+    fmt.printfln("Part 1: %v", accum)
+}
+
+part2 :: proc() {
+    content, _ := os.read_entire_file("day4-input.txt", context.allocator)
+    barcode, _ := strings.remove_all(string(content), "\n")
+    delete(content)
+
+    accum := 0
+    length := find_lower_bound(barcode)
+    fmt.printfln("Part 2: %v", length)
+
+    delete(barcode)
+}
+
+main :: proc() {
+    context.logger = log.create_console_logger(lowest=.Warning)
+
+    tracker: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&tracker, context.allocator)
+    defer mem.tracking_allocator_destroy(&tracker)
+    context.allocator = mem.tracking_allocator(&tracker)
+    defer {
+        for _, leak in tracker.allocation_map {
+            fmt.printf("%v leaked %m\n", leak.location, leak.size)
+        }
+    }
+
+    part1()
+    // part1_fast()
+    part2()
+
+    // length := find_lower_bound("rro???g?g?????r???????g???yy?v?o???vb?g???y??v?or????r?o????????r??v?r")
+    // length := find_lower_bound("o??v???y")
+    // fmt.println(length)
 }
 
 @(test)
@@ -191,11 +261,6 @@ correct_seq :: proc(t: ^testing.T) {
 
 @(test)
 correct_sum :: proc(t: ^testing.T) {
-    Input :: struct {
-        barcode: string,
-        min_seq_len: int,
-    }
-
     barcodes := [?]string {
         "rgbrgbrgbr",
         "?rv",
@@ -212,4 +277,32 @@ correct_sum :: proc(t: ^testing.T) {
         delete(seq)
     }
     testing.expect_value(t, accum, 16)
+}
+
+@(test)
+lower_bound :: proc(t: ^testing.T) {
+    Input :: struct {
+        barcode: string,
+        min_seq_len: int,
+    }
+
+    barcodes := [?]Input {
+        {"rgbrgbrgbr", 3},
+        {"?rv", 2},
+        {"o??v???y", 5},
+        {"??bg?v??", 4},
+        {"??b?????", 1},
+        {"???", 1},
+    }
+
+    accum := 0
+    for input in barcodes {
+        length := find_lower_bound(input.barcode)
+        testing.expect_value(t, length, input.min_seq_len)
+        accum += length
+    }
+    testing.expect_value(t, accum, 16)
+
+    length := find_lower_bound("rro???g?g?????r???????g???yy?v?o???vb?g???y??v?or????r?o????????r??v?r")
+    testing.expect_value(t, length, 16)
 }
