@@ -125,36 +125,61 @@ op_execute :: proc(num: int, op: Op) -> int {
     unreachable()
 }
 
+check_all :: proc(unique: ^map[int]struct{}, prev: int, ops: []Op, depth := 0, max_depth := -1, max_num := -1) {
+    if max_depth >= 0 && depth >= max_depth {
+        return
+    }
+
+    /*
+       MIND DUMP
+       What criteria does a branch need to fulfill in order to be pruned?
+       - produces 0
+       Wait. If the branch produces an already existing number that means
+       another branch has already explored this path and we can stop searching.
+     */
+
+    for op in ops {
+        next := op_execute(prev, op)
+        if (max_depth >= 0 || !(next in unique)) && (max_num < 0 || next < max_num) {
+            unique[next] = {}
+            check_all(unique, next, ops, depth+1, max_depth, max_num)
+        }
+    }
+}
+
 main :: proc() {
-    // input := "[9] [*9] [/2] [1->9] [oct] [bksp]"
     input := "[bksp] [2] [9] [0->4] [*9] [/2] [oct] [*6] [1->9]"
 
     ops := parse_ops(input)
     defer delete(ops)
-    n := len(ops)
 
-    unique := make(map[int]struct{})
-    defer delete(unique)
-    unique[0] = {}
+    {
+        unique := make(map[int]struct{})
+        defer delete(unique)
+        unique[0] = {}
 
-    for i in ops {
-        level_zero := op_execute(0, i)
-        unique[level_zero] = {}
-        for j in ops {
-            level_one := op_execute(level_zero, j)
-            unique[level_one] = {}
-            for k in ops {
-                level_two := op_execute(level_one, k)
-                unique[level_two] = {}
-            }
+        check_all(&unique, 0, ops, max_depth=3)
+
+        result := 0
+        for k, _ in unique {
+            result += k
         }
+        fmt.printfln("Part 1: %v", result)
     }
 
-    result := 0
-    for k, _ in unique {
-        result += k
+    {
+        unique := make(map[int]struct{})
+        defer delete(unique)
+        unique[0] = {}
+
+        check_all(&unique, 0, ops, max_num=10000)
+
+        result := 0
+        for k, _ in unique {
+            result += k
+        }
+        fmt.printfln("Part 2: %v", result)
     }
-    fmt.println(result)
 }
 
 @(test)
@@ -202,4 +227,46 @@ test_perform_op :: proc(t: ^testing.T) {
     testing.expect_value(t, op_execute(0, {type=.Pop}), 0)
     testing.expect_value(t, op_execute(26, {type=.Pop}), 2)
     testing.expect_value(t, op_execute(2, {type=.Pop}), 0)
+}
+
+@(test)
+day5_example_part1 :: proc(t: ^testing.T) {
+    input := "[9] [*9] [/2] [1->9] [oct] [bksp]"
+
+    ops := parse_ops(input)
+    defer delete(ops)
+    n := len(ops)
+
+    unique := make(map[int]struct{})
+    defer delete(unique)
+    unique[0] = {}
+
+    check_all(&unique, 0, ops, max_depth=3)
+
+    result := 0
+    for k, _ in unique {
+        result += k
+    }
+    testing.expect_value(t, result, 4268)
+}
+
+@(test)
+day5_example_part2 :: proc(t: ^testing.T) {
+    input := "[9] [*9] [/2] [1->9] [oct] [bksp]"
+
+    ops := parse_ops(input)
+    defer delete(ops)
+    n := len(ops)
+
+    unique := make(map[int]struct{})
+    defer delete(unique)
+    unique[0] = {}
+
+    check_all(&unique, 0, ops, max_num=10000)
+
+    result := 0
+    for k, _ in unique {
+        result += k
+    }
+    testing.expect_value(t, result, 35332647)
 }
