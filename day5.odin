@@ -1,5 +1,6 @@
 package aoc26
 
+import "core:math"
 import "core:mem"
 import "core:fmt"
 import "core:os"
@@ -89,12 +90,13 @@ op_replace :: proc(num: int, from: int, to: int) -> int {
     it := num
     factor := 1
     for it > 0 {
-        if it % 10 == from {
+        div, mod := math.divmod(it, 10)
+        if mod == from {
             num += diff * factor
         }
 
         factor *= 10
-        it /= 10
+        it = div
     }
 
     return num
