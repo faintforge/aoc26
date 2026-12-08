@@ -163,202 +163,218 @@ locations_destroy :: proc(locations: Locations) {
     delete(locations.labels)
 }
 
-get_location :: proc(label: string, locs: map[string]Location) -> (x, y: int) {
-    loc, ok := locs[label]
-    fmt.ensuref(ok, "%v is not a valid location label", label)
-
-    switch loc.type {
-    case .Unknown: unreachable()
-    case .Between:
-        x0, y0 := get_location(loc.from, locs)
-        x1, y1 := get_location(loc.to, locs)
-        loc.x = (x1 + x0) / 2
-        loc.y = (y1 + y0) / 2
-        loc.is_known = true
-        log.debug(label, loc)
-    case .Offset:
-        x0, y0 := get_location(loc.from, locs)
-        log.debug(label, loc, x0, y0)
-        loc.x += x0
-        loc.y += y0
-        loc.is_known = true
-        log.debug(label, loc)
-    case .Fixed:
-        log.debug(label, loc)
-        assert(loc.is_known)
-    }
-
-    return loc.x, loc.y
-}
+// get_location :: proc(label: string, locs: Locations) -> (x, y: int) {
+//     loc, ok := locs.location_map[label]
+//     fmt.ensuref(ok, "%v is not a valid location label", label)
+//
+//     switch loc.type {
+//     case .Unknown: unreachable()
+//     case .Between:
+//         x0, y0 := get_location(loc.from, locs)
+//         x1, y1 := get_location(loc.to, locs)
+//         loc.x = (x1 + x0) / 2
+//         loc.y = (y1 + y0) / 2
+//         loc.is_known = true
+//         log.debug(label, loc)
+//     case .Offset:
+//         x0, y0 := get_location(loc.from, locs)
+//         log.debug(label, loc, x0, y0)
+//         loc.x += x0
+//         loc.y += y0
+//         loc.is_known = true
+//         log.debug(label, loc)
+//     case .Fixed:
+//         log.debug(label, loc)
+//         assert(loc.is_known)
+//     }
+//
+//     return loc.x, loc.y
+// }
 
 Vec2 :: distinct [2]f32
 
 Matrix :: struct {
-    size: int,
-    // row by column layout
+    cols: int,
+    rows: int,
+    // column-major
     data: []f32,
-    label_ids: []string,
     rhs_vector: []Vec2,
 }
 
-matrix_invert :: proc(mat: Matrix, allocator := context.allocator) -> []f32 {
+System :: struct {
+    using mat: Matrix,
+    labels: []string,
+}
+
+Matrix_Decomposition :: struct #all_or_none {
+    using mat: Matrix,
+    pivot_columns: []int,
+    consistent: bool,
+}
+
+matrix_get :: proc(m: Matrix, col: int, row: int) -> f32 {
+    return m.data[col*m.rows + row]
+}
+
+matrix_get_ptr :: proc(m: Matrix, col: int, row: int) -> ^f32 {
+    return &m.data[col*m.rows + row]
+}
+
+matrix_decompose :: proc(mat: Matrix, allocator := context.allocator) -> Matrix_Decomposition {
     // Implemented according to the following wikipedia article:
     // https://en.wikipedia.org/wiki/Gaussian_elimination
 
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 
-    inverse := make([]f32, mat.size*mat.size, allocator)
-    src := slice.clone(mat.data, context.temp_allocator)
-    tmp_row := make([]f32, mat.size, context.temp_allocator)
-    n := mat.size
-
-    for i in 0..<n {
-        inverse[i+i*n] = 1
+    src := Matrix {
+        cols=mat.cols,
+        rows=mat.rows,
+        data=slice.clone(mat.data, allocator),
+        rhs_vector=slice.clone(mat.rhs_vector, allocator),
     }
 
-    // Turn into echelon form
-    for diag in 0..<n {
-        pivot_row := -1
-        pivot_elem: f32 = 0
-        for row in diag..<n {
-            elem := src[diag + row*n]
-            if pivot_elem < elem {
-                pivot_row = row
-                pivot_elem = elem
-            }
-        }
-        // No pivot found (I think this means the matrix doesn't have an
-        // inverse)
-        if pivot_row == -1 {
-            delete(inverse)
-            return nil
-        }
+    pivot_cols := make([dynamic]int, allocator)
 
-        // Swap pivot row to top
-        if pivot_row != diag {
-            copy(tmp_row, src[pivot_row*n:][:n])
-            copy(src[pivot_row*n:][:n], src[diag*n:][:n])
-            copy(src[diag*n:][:n], tmp_row)
-
-            copy(tmp_row, inverse[pivot_row*n:][:n])
-            copy(inverse[pivot_row*n:][:n], inverse[diag*n:][:n])
-            copy(inverse[diag*n:][:n], tmp_row)
-            pivot_row = diag
-        }
-
-        // Make pivot only row with non-zero in the column
-        for row in pivot_row+1..<n {
-            factor := src[diag + row*n] / pivot_elem
-            for col in 0..<n {
-                src[col + row*n] -= src[col + pivot_row*n] * factor
-                inverse[col + row*n] -= inverse[col + pivot_row*n] * factor
-            }
-        }
-    }
-
-    for diag := n-1; diag >= 0; diag -= 1{
-        // Reduce
-        pivot_elem := src[diag + diag*n]
-        for row in 0..<diag {
-            factor := src[diag + row*n] / pivot_elem
-            for col in 0..<n {
-                src[col + row*n] -= src[col + diag*n] * factor
-                inverse[col + row*n] -= inverse[col + diag*n] * factor
+    pivot_row := 0
+    for col in 0..<mat.cols {
+        next_pivot := -1
+        max_value: f32 = 0
+        for row in pivot_row..<mat.rows {
+            elem := matrix_get(src, col, row)
+            if max_value < abs(elem) {
+                next_pivot = row
+                max_value = abs(elem)
             }
         }
 
-        // Normalize
-        for col in 0..<n {
-            src[col + diag*n] /= pivot_elem
-            inverse[col + diag*n] /= pivot_elem
+        // No pivot found
+        if next_pivot == -1 {
+            continue
+        }
+
+        // Swap rows
+        if pivot_row != next_pivot {
+            for i in 0..<mat.cols {
+                pivot_ptr := matrix_get_ptr(src, i, pivot_row)
+                next_ptr := matrix_get_ptr(src, i, next_pivot)
+
+                tmp := pivot_ptr^
+                pivot_ptr^ = next_ptr^
+                next_ptr^ = tmp
+            }
+
+            tmp := src.rhs_vector[pivot_row]
+            src.rhs_vector[pivot_row] = src.rhs_vector[next_pivot]
+            src.rhs_vector[next_pivot] = tmp
+        }
+
+        // Normalize pivot row
+        normalize_factor := 1.0 / matrix_get(src, col, pivot_row)
+        for i in col..<mat.cols {
+            matrix_get_ptr(src, i, pivot_row)^ *= normalize_factor
+        }
+        src.rhs_vector[pivot_row] *= normalize_factor
+
+        // Eliminate column from other rows
+        for row in 0..<mat.rows {
+            if row == pivot_row {
+                continue
+            }
+
+            factor := matrix_get(src, col, row)
+            for i in col..<mat.cols {
+                matrix_get_ptr(src, i, row)^ -= matrix_get(src, i, pivot_row) * factor
+            }
+            src.rhs_vector[row] -= src.rhs_vector[pivot_row]*factor
+        }
+
+        append(&pivot_cols, col)
+        pivot_row += 1
+    }
+
+    consistent := true
+    for row in 0..<mat.rows {
+        epsilon :: 1e-6
+        all_zeros := true
+        for col in 0..<mat.cols {
+            elem := matrix_get(src, col, row)
+            if abs(elem) > epsilon {
+                all_zeros = false
+                break
+            }
+        }
+        if all_zeros && (abs(src.rhs_vector[row].x) > epsilon || abs(src.rhs_vector[row].y) > epsilon) {
+            consistent = false
+            break
         }
     }
 
-    return inverse
+    return {
+        mat=src,
+        pivot_columns=pivot_cols[:],
+        consistent=consistent,
+    }
 }
 
-matrix_vec_mul :: proc(n: int, mat: []f32, vec: []Vec2, allocator := context.allocator) -> []Vec2 {
-    assert(len(mat) == n*n)
-    assert(len(vec) == n)
+matrix_vec_mul :: proc(rows, cols: int, mat: []f32, vec: []Vec2, allocator := context.allocator) -> []Vec2 {
+    assert(len(mat) == rows*cols)
+    assert(len(vec) == cols)
 
-    result := make([]Vec2, n)
-    for row in 0..<n {
-        for col in 0..<n {
-            result[row] += mat[row*n + col]*vec[col]
+    result := make([]Vec2, rows)
+    for row in 0..<rows {
+        for col in 0..<cols {
+            result[row] += mat[row*cols + col]*vec[col]
         }
     }
     return result
 }
 
-locations_to_matrix :: proc(locations: map[string][dynamic]Location) -> Matrix {
+locations_to_matrix :: proc(locations: Locations) -> System {
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 
-    entries, _ := slice.map_entries(locations, context.temp_allocator)
-    slice.sort_by_cmp(entries, proc(lhs, rhs: slice.Map_Entry(string, [dynamic]Location)) -> slice.Ordering {
+    entries, _ := slice.map_entries(locations.location_map, context.temp_allocator)
+    slice.sort_by_cmp(entries, proc(lhs, rhs: slice.Map_Entry(string, []Location)) -> slice.Ordering {
         return slice.Ordering(sort.compare_strings(lhs.key, rhs.key))
     })
 
-    ids := make([dynamic]string)
-    id_map := make(map[string]int, context.temp_allocator)
-    for entry, i in entries {
-        _, value_ptr, just_inserted, _ := map_entry(&id_map, entry.key)
-        if just_inserted {
-            value_ptr^ = len(ids)
-            append(&ids, entry.key)
-        }
-        for equation in entry.value {
-            switch equation.type {
-            case .Unknown: panic("Ew")
-            case .Fixed:
-            case .Between:
-                _, value_ptr, just_inserted, _ = map_entry(&id_map, equation.from)
-                if just_inserted {
-                    value_ptr^ = len(ids)
-                    append(&ids, equation.from)
-                }
-                _, value_ptr, just_inserted, _ = map_entry(&id_map, equation.to)
-                if just_inserted {
-                    value_ptr^ = len(ids)
-                    append(&ids, equation.to)
-                }
-            case .Offset:
-                _, value_ptr, just_inserted, _ = map_entry(&id_map, equation.from)
-                if just_inserted {
-                    value_ptr^ = len(ids)
-                    append(&ids, equation.from)
-                }
-            }
-        }
+    equation_count := 0
+    for entry in entries {
+        equation_count += len(entry.value)
     }
 
-    mat := Matrix {
-        size = len(ids),
-        data = make([]f32, len(ids)*len(ids)),
-        rhs_vector = make([]Vec2, len(ids)),
-        label_ids = ids[:],
+    width := len(locations.labels)
+    height := equation_count
+    mat := System {
+        cols = width,
+        rows = height,
+        data = make([]f32, width*height),
+        rhs_vector = make([]Vec2, width),
+        labels = locations.labels,
     }
+    log.debugf("%vx%v", mat.cols, mat.rows)
+
     row := 0
     for entry, i in entries {
-        label_id := id_map[entry.key]
+        label_id := locations.label_map[entry.key]
         for equation in entry.value {
             switch equation.type {
             case .Unknown: panic("This isn't supposed to happen")
             case .Fixed:
                 // A = (x,y)
-                mat.data[row*mat.size + label_id] = 1
+                matrix_get_ptr(mat, label_id, row)^ = 1
                 mat.rhs_vector[row] = {f32(equation.x), f32(equation.y)}
             case .Between:
                 // A = (B+C)/2 => 2A-B-C = (0,0)
-                from_id := id_map[equation.from]
-                to_id := id_map[equation.to]
-                mat.data[row*mat.size + label_id] = 2
-                mat.data[row*mat.size + from_id] = -1
-                mat.data[row*mat.size + to_id] = -1
+                from_id := locations.label_map[equation.from]
+                to_id := locations.label_map[equation.to]
+                matrix_get_ptr(mat, label_id, row)^ = 2
+                matrix_get_ptr(mat, from_id, row)^ = -1
+                matrix_get_ptr(mat, to_id, row)^ = -1
             case .Offset:
                 // A = B+(dx,dy) => A-B = (dx,dy)
-                from_id := id_map[equation.from]
-                mat.data[row*mat.size + label_id] = 1
-                mat.data[row*mat.size + from_id] = -1
+                from_id := locations.label_map[equation.from]
+                matrix_get_ptr(mat, label_id, row)^ = 1
+                matrix_get_ptr(mat, from_id, row)^ = -1
                 mat.rhs_vector[row] = {f32(equation.x), f32(equation.y)}
             }
 
@@ -369,9 +385,9 @@ locations_to_matrix :: proc(locations: map[string][dynamic]Location) -> Matrix {
     return mat
 }
 
-get_location_graph :: proc(locations: Locations, root: string) {
+get_location_system :: proc(locations: Locations, root: string) -> System {
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-    needed_ids := make(map[int]struct{}, context.temp_allocator)
+    needed_ids := make(map[int]string, context.temp_allocator)
     needed_equations := make([dynamic]Location, context.temp_allocator)
 
     stack := make([dynamic]string, context.temp_allocator)
@@ -384,7 +400,7 @@ get_location_graph :: proc(locations: Locations, root: string) {
             continue
         }
 
-        needed_ids[id] = {}
+        needed_ids[id] = label
 
         equations, has_equations := locations.location_map[label]
         if has_equations {
@@ -397,10 +413,60 @@ get_location_graph :: proc(locations: Locations, root: string) {
                 append(&needed_equations, eq)
             }
         }
+
+        for backlink in locations.backlinks[id] {
+            append(&stack, locations.labels[backlink])
+        }
     }
 
-    fmt.println(needed_ids, needed_equations[:])
-    fmt.println(len(needed_ids), len(needed_equations))
+    labels, _ := slice.map_values(needed_ids)
+    slice.sort(labels)
+    label_map := make(map[string]int, context.temp_allocator)
+    for label, i in labels {
+        _, value_ptr, unique, _ := map_entry(&label_map, label)
+        assert(unique)
+        value_ptr^ = i
+    }
+
+    width := len(needed_ids)
+    height := len(needed_equations)
+    mat := System {
+        cols = width,
+        rows = height,
+        data = make([]f32, width*height),
+        rhs_vector = make([]Vec2, height),
+        labels = labels,
+    }
+    log.debugf("%vx%v", mat.cols, mat.rows)
+
+    row := 0
+    for eq in needed_equations {
+        coeff_idx := label_map[eq.label]
+        switch eq.type {
+        case .Unknown: panic("This isn't supposed to happen")
+        case .Fixed:
+            // A = (x,y)
+            matrix_get_ptr(mat, coeff_idx, row)^ = 1
+            mat.rhs_vector[row] = {f32(eq.x), f32(eq.y)}
+            case .Between:
+            // A = (B+C)/2 => 2A-B-C = (0,0)
+            from_coeff_idx := label_map[eq.from]
+            to_coeff_idx := label_map[eq.to]
+            matrix_get_ptr(mat, coeff_idx, row)^ = 2
+            matrix_get_ptr(mat, from_coeff_idx, row)^ = -1
+            matrix_get_ptr(mat, to_coeff_idx, row)^ = -1
+            case .Offset:
+            // A = B+(dx,dy) => A-B = (dx,dy)
+            from_coeff_idx := label_map[eq.from]
+            matrix_get_ptr(mat, coeff_idx, row)^ = 1
+            matrix_get_ptr(mat, from_coeff_idx, row)^ = -1
+            mat.rhs_vector[row] = {f32(eq.x), f32(eq.y)}
+        }
+
+        row += 1
+    }
+
+    return mat
 }
 
 main :: proc() {
@@ -428,27 +494,6 @@ main :: proc() {
         context.logger = log.create_console_logger()
         defer log.destroy_console_logger(context.logger)
     }
-
-    input_raw, err := os.read_entire_file("day7-input.txt", context.allocator)
-    assert(err == nil)
-    defer delete(input_raw)
-    input := string(input_raw)
-
-    // input := """
-    // A is at 0,0
-    // D is at 2,0
-    // A is between B and C
-    // D is between B and E
-    // C is between D and E
-    // """
-    // _ = ""
-
-    // input := """
-    // A is +0,+0 from B
-    // B is +0,+0 from A
-    // C is at 12,34
-    // """
-    // _ = ""
 
     /*
        PART 2 THOUGHTS
@@ -510,7 +555,50 @@ main :: proc() {
        able to recursivly walk the locations from X, put all needed labels into
        a map and create a matrix from that. We'll see if it'll have an inverse
        or not.
+
+       UPDATE DAY 8
+       I feel like I'm closer but I still need to figure out some criteria for
+       reducing the amount of labels needed for each system.
+
+       THOUGHT
+       Maybe adding a pass which tries to determine every single label given
+       through the naive "follow the labels" method. Perhaps that'll reduce the
+       matrix size. There also *must* be some way to eliminate already known
+       labels that have no bearing on the result.
      */
+
+    input_raw, err := os.read_entire_file("day7-input.txt", context.allocator)
+    assert(err == nil)
+    defer delete(input_raw)
+    input := string(input_raw)
+
+    // input := """
+    // A is at 10606,13707
+    // B is +17,-161 from A
+    // C is -91,+60 from D
+    // E is at 10379,13888
+    // G is +0,-0 from H
+    // SHOVEL is between F and C
+    // F is at 9960,13817
+    // D is between E and B
+    // """
+    // _ = ""
+
+    // input := """
+    // A is at 0,0
+    // D is at 2,0
+    // A is between B and C
+    // D is between B and E
+    // C is between D and E
+    // """
+    // _ = ""
+
+    // input := """
+    // A is +0,+0 from B
+    // B is at 12,34
+    // Z is at 0,0
+    // """
+    _ = ""
 
     log.debug("Parsing locations")
     locs := parse_locations(input)
@@ -518,68 +606,97 @@ main :: proc() {
 
     // fmt.printfln("%#v", locs)
 
-    log.debug("Finding all needed locations")
-    // get_location_graph(locs, "E")
-    // get_location_graph(locs, "X")
-
-    // log.debug("Converting to matrix")
-    // mat := locations_to_matrix(locs)
+    // location := "A"
+    // location := "SHOVEL"
+    // location := "X"
+    // log.debugf("Building system for location %v", location)
+    // mat := get_location_system(locs, location)
     // defer {
     //     delete(mat.data)
-    //     delete(mat.label_ids)
     //     delete(mat.rhs_vector)
+    //     delete(mat.labels)
     // }
-    //
-    // log.debug("Finding inverse matrix")
-    // inverse := matrix_invert(mat)
-    // defer delete(inverse)
-    // if inverse == nil {
-    //     log.error("Matrix has no inverse")
-    //     return
-    // }
-    //
-    // log.debug("Multiplying")
-    // answer := matrix_vec_mul(mat.size, inverse, mat.rhs_vector)
-    // defer delete(answer)
-    //
-    // fmt.println(answer)
 
-    // for row in 0..<mat.size {
-    //     for col in 0..<mat.size {
-    //         fmt.printf("% 2v ", mat.data[row*mat.size+col])
-    //         // fmt.printf("%v ", mat.data[row*mat.size+col])
+    log.debug("Converting to matrix")
+    mat := locations_to_matrix(locs)
+    defer {
+        delete(mat.data)
+        delete(mat.rhs_vector)
+    }
+
+    log.debug("Decomposing matrix")
+    decomposed := matrix_decompose(mat)
+    defer {
+        delete(decomposed.data)
+        delete(decomposed.rhs_vector)
+        delete(decomposed.pivot_columns)
+    }
+    if !decomposed.consistent {
+        log.error("Inconsistent system")
+    }
+
+    // log.debug("Multiplying")
+    // answer := matrix_vec_mul(mat.width, mat.height, inverse, mat.rhs_vector)
+    // defer delete(answer)
+
+    // fmt.println("Given system")
+    // for row in 0..<mat.height {
+    //     for col in 0..<mat.width {
+    //         fmt.printf("% 2v ", mat.data[row*mat.width+col])
     //     }
-    //     fmt.printfln("* %v = %v", mat.label_ids[row], mat.rhs_vector[row])
+    //     fmt.printfln("= %v", mat.rhs_vector[row])
+    // }
+
+    // fmt.println("Decomposed system")
+    // for row in 0..<mat.rows {
+    //     for col in 0..<mat.cols {
+    //         fmt.printf("% 2v ", matrix_get(decomposed, col, row))
+    //     }
+    //     // fmt.printfln("* %v = %v", mat.labels[row], answer[row])
+    //     fmt.println()
     // }
 
     // x, y := get_location("SHOVEL", locs)
     // fmt.printfln("Part 1: %v,%v", x, y)
+
+    // fmt.println(decomposed.rhs_vector)
+
+    for label, i in mat.labels {
+        if label == "SHOVEL" {
+            for row in 0..<decomposed.rows {
+                coefficient := matrix_get(decomposed, i, row)
+                if coefficient != 0 {
+                    answer := decomposed.rhs_vector[row]
+                    fmt.printfln("Part 1: %v,%v", answer.x, answer.y)
+                    break
+                }
+            }
+            break
+        }
+    }
+
+    for label, i in mat.labels {
+        if label == "X" {
+            for row in 0..<decomposed.rows {
+                coefficient := matrix_get(decomposed, i, row)
+                if coefficient != 0 {
+                    answer := decomposed.rhs_vector[row]
+                    fmt.printfln("Part 2: %v,%v", answer.x, answer.y)
+                    break
+                }
+            }
+            break
+        }
+    }
 }
 
-// @(test)
-// day7_example_part1 :: proc(t: ^testing.T) {
-//     input := """
-//     A is at 10606,13707
-//     B is +17,-161 from A
-//     C is -91,+60 from D
-//     E is at 10379,13888
-//     G is +0,-0 from H
-//     SHOVEL is between F and C
-//     F is at 9960,13817
-//     D is between E and B
-//     """
-//
-//     locs := parse_locations(input)
-//     defer {
-//         for k, v in locs {
-//             delete(k)
-//             delete(v.from)
-//             delete(v.to)
-//         }
-//         delete(locs)
-//     }
-//
-//     x, y := get_location("SHOVEL", locs)
-//     testing.expect_value(t, x, 10185)
-//     testing.expect_value(t, y, 13797)
-// }
+@(test)
+vector_operations :: proc(t: ^testing.T) {
+    a := Vec2 {1, 1}
+    a *= 2
+    testing.expect_value(t, a, {2,2})
+    a += 2
+    testing.expect_value(t, a, {4,4})
+    a += {1, 2}
+    testing.expect_value(t, a, {5,6})
+}
