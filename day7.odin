@@ -213,11 +213,13 @@ Matrix_Decomposition :: struct #all_or_none {
 }
 
 matrix_get :: proc(m: Matrix, col: int, row: int) -> f32 {
-    return m.data[col*m.rows + row]
+    // return m.data[col*m.rows + row]
+    return m.data[col+row*m.cols]
 }
 
 matrix_get_ptr :: proc(m: Matrix, col: int, row: int) -> ^f32 {
-    return &m.data[col*m.rows + row]
+    // return &m.data[col*m.rows + row]
+    return &m.data[col+row*m.cols]
 }
 
 matrix_decompose :: proc(mat: Matrix, allocator := context.allocator) -> Matrix_Decomposition {
@@ -282,6 +284,10 @@ matrix_decompose :: proc(mat: Matrix, allocator := context.allocator) -> Matrix_
             }
 
             factor := matrix_get(src, col, row)
+            if factor == 0 {
+                continue
+            }
+
             for i in col..<mat.cols {
                 matrix_get_ptr(src, i, row)^ -= matrix_get(src, i, pivot_row) * factor
             }
@@ -314,19 +320,6 @@ matrix_decompose :: proc(mat: Matrix, allocator := context.allocator) -> Matrix_
         pivot_columns=pivot_cols[:],
         consistent=consistent,
     }
-}
-
-matrix_vec_mul :: proc(rows, cols: int, mat: []f32, vec: []Vec2, allocator := context.allocator) -> []Vec2 {
-    assert(len(mat) == rows*cols)
-    assert(len(vec) == cols)
-
-    result := make([]Vec2, rows)
-    for row in 0..<rows {
-        for col in 0..<cols {
-            result[row] += mat[row*cols + col]*vec[col]
-        }
-    }
-    return result
 }
 
 locations_to_matrix :: proc(locations: Locations) -> System {
