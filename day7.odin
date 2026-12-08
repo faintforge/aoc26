@@ -19,11 +19,23 @@ Location_Type :: enum {
 }
 
 Location :: struct #all_or_none {
+    label: string,
     type: Location_Type,
     x, y: int,
     from: string,
     to: string,
     is_known: bool,
+}
+
+Locations :: struct {
+    // label -> location
+    location_map: map[string][]Location,
+    // label -> index into 'labels'
+    label_map: map[string]int,
+    // All mentioned labels. Not all labels will appear in 'location_map'
+    labels: []string,
+    // Slice of slices with indices to 'labels'
+    backlinks: [][]int,
 }
 
 parse_coords :: proc(input: string) -> (x, y: int) {
@@ -35,8 +47,13 @@ parse_coords :: proc(input: string) -> (x, y: int) {
     return ix, iy
 }
 
-parse_locations :: proc(input: string, allocator := context.allocator) -> map[string][dynamic]Location {
-    locs := make(map[string][dynamic]Location, allocator)
+parse_locations :: proc(input: string, allocator := context.allocator) -> Locations {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+
+    location_map := make(map[string][dynamic]Location, context.temp_allocator)
+    label_map := make(map[string]int, allocator)
+    labels := make([dynamic]string, allocator)
+    backlinks := make([dynamic][dynamic]int, context.temp_allocator)
 
     it := strings.trim_space(input)
     for line in strings.split_lines_iterator(&it) {
@@ -44,7 +61,6 @@ parse_locations :: proc(input: string, allocator := context.allocator) -> map[st
             continue
         }
 
-        runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
         parts := strings.split(line, " ", context.temp_allocator)
 
         label := parts[0]
@@ -56,6 +72,7 @@ parse_locations :: proc(input: string, allocator := context.allocator) -> map[st
             assert(len(parts) == 6)
             assert(parts[4] == "and")
             loc = {
+                label = label,
                 type = .Between,
                 x = 0,
                 y = 0,
@@ -67,6 +84,7 @@ parse_locations :: proc(input: string, allocator := context.allocator) -> map[st
             assert(len(parts) == 4)
             x, y := parse_coords(parts[3])
             loc = {
+                label = label,
                 type = .Fixed,
                 x = x,
                 y = y,
@@ -81,6 +99,7 @@ parse_locations :: proc(input: string, allocator := context.allocator) -> map[st
             assert(parts[3] == "from")
             x, y := parse_coords(parts[2])
             loc = {
+                label = label,
                 type = .Offset,
                 x = x,
                 y = y,
@@ -90,14 +109,58 @@ parse_locations :: proc(input: string, allocator := context.allocator) -> map[st
             }
         }
 
-        if !(label in locs) {
-            locs[label] = make([dynamic]Location, allocator)
+        for l in ([]string{loc.label, loc.from, loc.to}) {
+            if l == "" {
+                continue
+            }
+
+            if !(l in label_map) {
+                label_map[l] = len(labels)
+                append(&labels, l)
+                append(&backlinks, make([dynamic]int, context.temp_allocator))
+            }
+
+            if l != loc.label {
+                index := label_map[l]
+                mentioner_index := label_map[loc.label]
+                append(&backlinks[index], mentioner_index)
+            }
+        }
+
+        if !(label in location_map) {
+            location_map[label] = make([dynamic]Location, context.temp_allocator)
         }
         fmt.ensuref(loc.type != .Unknown, "Invalid location: %v", line)
-        append(&locs[label], loc)
+        append(&location_map[label], loc)
     }
 
-    return locs
+    result := Locations {
+        label_map = label_map,
+        labels = labels[:],
+        backlinks = make([][]int, len(backlinks), allocator)
+    }
+    result.location_map = make(map[string][]Location, allocator)
+    for k, v in location_map {
+        result.location_map[k] = slice.clone(v[:])
+    }
+    for entry, i in backlinks {
+        result.backlinks[i] = slice.clone(entry[:])
+    }
+
+    return result
+}
+
+locations_destroy :: proc(locations: Locations) {
+    for _, v in locations.location_map {
+        delete(v)
+    }
+    delete(locations.location_map)
+    delete(locations.label_map)
+    for backlink in locations.backlinks {
+        delete(backlink)
+    }
+    delete(locations.backlinks)
+    delete(locations.labels)
 }
 
 get_location :: proc(label: string, locs: map[string]Location) -> (x, y: int) {
@@ -306,10 +369,38 @@ locations_to_matrix :: proc(locations: map[string][dynamic]Location) -> Matrix {
     return mat
 }
 
-find_cycles :: proc(locs: map[string][dynamic]Location) {
+get_location_graph :: proc(locations: Locations, root: string) {
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    needed_ids := make(map[int]struct{}, context.temp_allocator)
+    needed_equations := make([dynamic]Location, context.temp_allocator)
 
-    visited := make([]bool, len())
+    stack := make([dynamic]string, context.temp_allocator)
+    append(&stack, root)
+
+    for len(stack) > 0 {
+        label := pop(&stack)
+        id := locations.label_map[label]
+        if id in needed_ids {
+            continue
+        }
+
+        needed_ids[id] = {}
+
+        equations, has_equations := locations.location_map[label]
+        if has_equations {
+            for eq in equations {
+                for l in ([]string{eq.from, eq.to}) {
+                    if l != "" {
+                        append(&stack, l)
+                    }
+                }
+                append(&needed_equations, eq)
+            }
+        }
+    }
+
+    fmt.println(needed_ids, needed_equations[:])
+    fmt.println(len(needed_ids), len(needed_equations))
 }
 
 main :: proc() {
@@ -338,27 +429,26 @@ main :: proc() {
         defer log.destroy_console_logger(context.logger)
     }
 
-    // input_raw, err := os.read_entire_file("day7-input.txt", context.allocator)
-    // assert(err == nil)
-    // defer delete(input_raw)
-    // input := string(input_raw)
+    input_raw, err := os.read_entire_file("day7-input.txt", context.allocator)
+    assert(err == nil)
+    defer delete(input_raw)
+    input := string(input_raw)
 
     // input := """
     // A is at 0,0
     // D is at 2,0
-    //
     // A is between B and C
     // D is between B and E
     // C is between D and E
     // """
     // _ = ""
 
-    input := """
-    A is +0,+0 from B
-    B is +0,+0 from A
-    C is at 12,34
-    """
-    _ = ""
+    // input := """
+    // A is +0,+0 from B
+    // B is +0,+0 from A
+    // C is at 12,34
+    // """
+    // _ = ""
 
     /*
        PART 2 THOUGHTS
@@ -411,41 +501,48 @@ main :: proc() {
        cycle, it means we're in an island and can just remove all labels in the
        current recursion stack. I'm *farily* certain any other island won't
        matter because only cycles do not have a valid solution.
+
+       UPDATE FOR TOMORROW
+       Okay, so realization struck when going to bed. I don't need to eliminate
+       all non-valid branches. Also, my previous idea of cyclical islands was
+       wrong since the first attempt at just querying for the position of X
+       didn't get stuck in an infinite loop. From this, I should (hopefully) be
+       able to recursivly walk the locations from X, put all needed labels into
+       a map and create a matrix from that. We'll see if it'll have an inverse
+       or not.
      */
 
     log.debug("Parsing locations")
     locs := parse_locations(input)
-    defer {
-        for _, v in locs {
-            delete(v)
-        }
-        delete(locs)
-    }
+    defer locations_destroy(locs)
 
-    log.debug("Finding cycles")
-    find_cycles(locs)
+    // fmt.printfln("%#v", locs)
 
-    log.debug("Converting to matrix")
-    mat := locations_to_matrix(locs)
-    defer {
-        delete(mat.data)
-        delete(mat.label_ids)
-        delete(mat.rhs_vector)
-    }
+    log.debug("Finding all needed locations")
+    // get_location_graph(locs, "E")
+    // get_location_graph(locs, "X")
 
-    log.debug("Finding inverse matrix")
-    inverse := matrix_invert(mat)
-    defer delete(inverse)
-    if inverse == nil {
-        log.error("Matrix has no inverse")
-        return
-    }
-
-    log.debug("Multiplying")
-    answer := matrix_vec_mul(mat.size, inverse, mat.rhs_vector)
-    defer delete(answer)
-
-    fmt.println(answer)
+    // log.debug("Converting to matrix")
+    // mat := locations_to_matrix(locs)
+    // defer {
+    //     delete(mat.data)
+    //     delete(mat.label_ids)
+    //     delete(mat.rhs_vector)
+    // }
+    //
+    // log.debug("Finding inverse matrix")
+    // inverse := matrix_invert(mat)
+    // defer delete(inverse)
+    // if inverse == nil {
+    //     log.error("Matrix has no inverse")
+    //     return
+    // }
+    //
+    // log.debug("Multiplying")
+    // answer := matrix_vec_mul(mat.size, inverse, mat.rhs_vector)
+    // defer delete(answer)
+    //
+    // fmt.println(answer)
 
     // for row in 0..<mat.size {
     //     for col in 0..<mat.size {
