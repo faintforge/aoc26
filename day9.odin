@@ -9,6 +9,7 @@ import "core:slice"
 import "core:strings"
 import "core:terminal/ansi"
 import "core:testing"
+import "core:time"
 
 /*
    FIRST THOUGHTS
@@ -23,7 +24,7 @@ import "core:testing"
    - Trace must have strictly 2 followable connections
  */
 
-Trace :: enum {
+Trace :: enum u8 {
     Obstruction, // #
     Damaged,     // .
     Vertical,    // -
@@ -34,7 +35,7 @@ Trace :: enum {
     North_West,  // J
 }
 
-Connection :: enum {
+Connection :: enum u8 {
     Up,
     Down,
     Left,
@@ -47,22 +48,30 @@ Connection_Set :: struct {
     is_trace: bit_set[Connection],
 }
 
-Mainboard :: struct {
+Mainboard :: struct #all_or_none {
     width, height: int,
     traces: []Trace,
+    connections: []Connection_Set
 }
 
 mainboard_parse :: proc(input: string, allocator := context.allocator) -> Mainboard {
     trim_input := strings.trim_space(input)
 
     width := strings.index_byte(trim_input, '\n')
+    if width == -1 { width = len(trim_input) }
     height := strings.count(trim_input, "\n") + 1
-    traces := make([]Trace, width*height, allocator)
+
+    board := Mainboard {
+        width = width,
+        height = height,
+        traces = make([]Trace, width*height, allocator),
+        connections = make([]Connection_Set, width*height, allocator),
+    }
 
     it := trim_input
     y := 0
     for line in strings.split_lines_iterator(&it) {
-        ensure(len(line) == width)
+        ensure(len(line) == board.width)
         for c, x in line {
             trace: Trace
 
@@ -79,22 +88,19 @@ mainboard_parse :: proc(input: string, allocator := context.allocator) -> Mainbo
                 fmt.panicf("Invalid input character: %v", c)
             }
 
-            traces[x+y*width] = trace
+            mainboard_set(&board, trace, x, y)
         }
         y += 1
     }
 
-    return {
-        width = width,
-        height = height,
-        traces = traces,
-    }
+    return board
 }
 
 mainboard_print :: proc(board: Mainboard) {
     for y in 0..<board.height {
         for x in 0..<board.width {
-            switch mainboard_get(board, x, y) {
+            trace, _ := mainboard_get(board, x, y)
+            switch trace {
             case .Obstruction: fmt.print('#')
             case .Damaged:     fmt.print('.')
             case .Vertical:    fmt.print('|')
@@ -109,63 +115,87 @@ mainboard_print :: proc(board: Mainboard) {
     }
 }
 
-mainboard_get :: proc(board: Mainboard, x, y: int) -> Trace {
+mainboard_set :: proc(board: ^Mainboard, trace: Trace, x, y: int) {
     if x < 0 || x >= board.width || y < 0 || y >= board.height {
-        return .Obstruction
+        return
     }
-    return board.traces[x+y*board.width]
+
+    add_connection :: proc(board: ^Mainboard, x, y: int, dir: Connection, is_trace: bool) {
+        if x < 0 || x >= board.width || y < 0 || y >= board.height {
+            return
+        }
+        set := &board.connections[x+y*board.width]
+        set.set += {dir}
+        if is_trace {
+            set.is_trace += {dir}
+        } else {
+            set.is_trace -= {dir}
+        }
+    }
+
+    remove_connection :: proc(board: ^Mainboard, x, y: int, dir: Connection) {
+        if x < 0 || x >= board.width || y < 0 || y >= board.height {
+            return
+        }
+        set := &board.connections[x+y*board.width]
+        set.set -= {dir}
+        set.is_trace -= {dir}
+    }
+
+    idx := x+y*board.width
+    board.traces[idx] = trace
+
+    switch trace {
+    case .Obstruction:
+        remove_connection(board, x, y+1, .Up)
+        remove_connection(board, x, y-1, .Down)
+        remove_connection(board, x+1, y, .Left)
+        remove_connection(board, x-1, y, .Right)
+    case .Damaged:
+        add_connection(board, x, y+1, .Up, false)
+        add_connection(board, x, y-1, .Down, false)
+        add_connection(board, x+1, y, .Left, false)
+        add_connection(board, x-1, y, .Right, false)
+    case .Vertical:
+        add_connection(board, x, y+1, .Up, true)
+        add_connection(board, x, y-1, .Down, true)
+        remove_connection(board, x+1, y, .Left)
+        remove_connection(board, x-1, y, .Right)
+    case .Horizontal:
+        remove_connection(board, x, y+1, .Up)
+        remove_connection(board, x, y-1, .Down)
+        add_connection(board, x+1, y, .Left, true)
+        add_connection(board, x-1, y, .Right, true)
+    case .South_East:
+        add_connection(board, x, y+1, .Up, true)
+        remove_connection(board, x, y-1, .Down)
+        add_connection(board, x+1, y, .Left, true)
+        remove_connection(board, x-1, y, .Right)
+    case .South_West:
+        add_connection(board, x, y+1, .Up, true)
+        remove_connection(board, x, y-1, .Down)
+        remove_connection(board, x+1, y, .Left)
+        add_connection(board, x-1, y, .Right, true)
+    case .North_East:
+        remove_connection(board, x, y+1, .Up)
+        add_connection(board, x, y-1, .Down, true)
+        add_connection(board, x+1, y, .Left, true)
+        remove_connection(board, x-1, y, .Right)
+    case .North_West:
+        remove_connection(board, x, y+1, .Up)
+        add_connection(board, x, y-1, .Down, true)
+        remove_connection(board, x+1, y, .Left)
+        add_connection(board, x-1, y, .Right, true)
+    case: unreachable()
+    }
 }
 
-mainboard_possible_connections :: proc(board: Mainboard, x, y: int) -> Connection_Set {
-    connections: Connection_Set
-
-    up    := mainboard_get(board, x, y-1)
-    down  := mainboard_get(board, x, y+1)
-    left  := mainboard_get(board, x-1, y)
-    right := mainboard_get(board, x+1, y)
-
-    // We HAVE to connect to traces leading into us that are known, so check
-    // those first.
-
-    if up == .Vertical || up == .South_East || up == .South_West {
-        connections.set += {.Up}
-        connections.is_trace += {.Up}
+mainboard_get :: proc(board: Mainboard, x, y: int) -> (trace: Trace, connections: Connection_Set) {
+    if x < 0 || x >= board.width || y < 0 || y >= board.height {
+        return .Obstruction, {}
     }
-    if down == .Vertical || down == .North_East || down == .North_West {
-        connections.set += {.Down}
-        connections.is_trace += {.Down}
-    }
-    if left == .Horizontal || left == .North_East || left == .South_East {
-        connections.set += {.Left}
-        connections.is_trace += {.Left}
-    }
-    if right == .Horizontal || right == .North_West || right == .South_West {
-        connections.set += {.Right}
-        connections.is_trace += {.Right}
-    }
-
-    if card(connections.set) >= 2 {
-        return connections
-    }
-
-    if up == .Damaged {
-        connections.set += {.Up}
-        connections.is_trace -= {.Up}
-    }
-    if down == .Damaged {
-        connections.set += {.Down}
-        connections.is_trace -= {.Down}
-    }
-    if left == .Damaged {
-        connections.set += {.Left}
-        connections.is_trace -= {.Left}
-    }
-    if right == .Damaged {
-        connections.set += {.Right}
-        connections.is_trace -= {.Right}
-    }
-
-    return connections
+    idx := x+y*board.width
+    return board.traces[idx], board.connections[idx]
 }
 
 connections_to_trace :: proc(set: Connection_Set) -> Trace {
@@ -190,12 +220,11 @@ mainboard_collapse :: proc(board: ^Mainboard) {
         updated := false
         for y in 0..<board.height {
             for x in 0..<board.width {
-                trace := mainboard_get(board^, x, y)
+                trace, connections := mainboard_get(board^, x, y)
                 if trace != .Damaged {
                     continue
                 }
 
-                connections := mainboard_possible_connections(board^, x, y)
                 new_trace := connections_to_trace(connections)
                 if new_trace != trace {
                     updated = true
@@ -216,7 +245,8 @@ mainboard_get_print_time :: proc(board: Mainboard) -> int {
     for y in 0..<board.height {
         for x in 0..<board.width {
             position_factor := 1 + x*1000 + y
-            switch mainboard_get(board, x, y) {
+            trace, _ := mainboard_get(board, x, y)
+            switch trace {
             case .Obstruction:
             case .Damaged:
             case .Vertical: total += 2 * position_factor
@@ -250,9 +280,8 @@ mainboard_valid_trace :: proc(board: Mainboard, x, y: int) -> bool {
     // 2) May only connect to damaged after neighboring traces have been
     //    satisfied
 
-    trace := mainboard_get(board, x, y)
+    trace, connections := mainboard_get(board, x, y)
     trace_conns := trace_to_connections(trace)
-    connections := mainboard_possible_connections(board, x, y)
 
     if card(connections.is_trace) > 2 {
         return false
@@ -262,53 +291,13 @@ mainboard_valid_trace :: proc(board: Mainboard, x, y: int) -> bool {
         return false
     }
 
-    for dir0 in connections.is_trace {
-        for dir1 in Connection {
-            if dir1 == dir0 {
-                continue
-            }
-
-            if trace_conns < {dir0, dir1} {
-                return false
-            }
+    for dir in connections.is_trace {
+        if !(dir in trace_conns) {
+            return false
         }
     }
 
     return trace_conns <= connections.set
-}
-
-mainboard_valid :: proc(board: Mainboard) -> (valid: bool, x, y: int) {
-    for y in 0..<board.height {
-        for x in 0..<board.width {
-            if !mainboard_valid_trace(board, x, y) {
-                return false, x, y
-            }
-        }
-    }
-    return true, -1, -1
-}
-
-mainboard_first_damaged :: proc(board: Mainboard, start_x, start_y: int) -> (x, y: int) {
-    for y in start_y..<board.height {
-        for x in 0..<board.width {
-            if board.traces[x+y*board.width] == .Damaged {
-                return x, y
-            }
-        }
-    }
-    return -1, -1
-}
-
-mainboard_valid_partial :: proc(board: Mainboard, end_x, end_y: int) -> bool {
-    ensure(end_x < board.width && end_y < board.height)
-    for y in 0..=end_y {
-        for x in 0..=end_x {
-            if !mainboard_valid_trace(board, x, y) {
-                return false
-            }
-        }
-    }
-    return true
 }
 
 Solver :: struct #all_or_none {
@@ -327,7 +316,7 @@ solver_create :: proc(board: ^Mainboard, allocator := context.allocator) -> Solv
     known := make([]bool, board.width*board.height, allocator)
     for y in 0..<board.height {
         for x in 0..<board.width {
-            trace := mainboard_get(board^, x, y)
+            trace, _ := mainboard_get(board^, x, y)
             if trace != .Damaged {
                 known[x+y*board.width] = true
             }
@@ -357,9 +346,9 @@ solver_destroy :: proc(solver: Solver) {
 
 solver_log :: proc(solver: Solver) {
     mainboard_print(solver.board^)
-    log.debugf("pos = %v,%v", solver.x, solver.y)
-    log.debugf("stack = %v", solver.stack)
-    log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
+    // log.debugf("pos = %v,%v", solver.x, solver.y)
+    // log.debugf("stack = %v", solver.stack)
+    // log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
 }
 
 solver_peek :: proc(solver: Solver) -> (trace: Trace, is_known: bool, is_walked: bool) {
@@ -384,9 +373,8 @@ solver_valid_trace :: proc(solver: Solver) -> bool {
 }
 
 solver_set_trace :: proc(solver: ^Solver, trace: Trace) {
-    idx := solver.x+solver.y*solver.width
-    assert(!solver.is_known[idx])
-    solver.traces[idx] = trace
+    assert(!solver.is_known[solver.x+solver.y*solver.width])
+    mainboard_set(solver^, trace, solver.x, solver.y)
 }
 
 solver_backtrack :: proc(solver: ^Solver) {
@@ -465,8 +453,6 @@ solver_walk_trace :: proc(solver: ^Solver) -> bool {
 }
 
 solver_is_finished :: proc(solver: Solver) -> bool {
-    // Subtract one because the last one won't get walked set to true since it
-    // fails, trying to close the loop.
     return slice.count(solver.is_walked, true) >= solver.walkable_count
 }
 
@@ -505,12 +491,15 @@ solver_run :: proc(solver: ^Solver) {
             ansi.CSI + "2J"
         )
     }
-    for {
+    for i := 0;; i += 1 {
         when ODIN_DEBUG {
-            fmt.print(ansi.CSI + ansi.CUP)
-            solver_log(solver^)
+            if i % 1000000 == 0 {
+                log.debugf("iteration %v", i)
+                log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
+                // fmt.print(ansi.CSI + ansi.CUP)
+                // solver_log(solver^)
+            }
         }
-        // time.sleep(10*time.Millisecond)
 
         if !solver_valid_trace(solver^) {
             solver_next_trace(solver);
@@ -539,21 +528,21 @@ main :: proc() {
     input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
     assert(err == nil)
     defer delete(input_raw)
-    // input := string(input_raw)
+    input := string(input_raw)
 
-    input := """
-    ..........
-    .|.F..|...
-    ..|....-..
-    ...L.F-..J
-    L...#...-.
-    .....-...|
-    ..7#L..|..
-    |.........
-    ..||..-.-.
-    ..........
-    """
-    _ = ""
+    // input := """
+    // ..........
+    // .|.F..|...
+    // ..|....-..
+    // ...L.F-..J
+    // L...#...-.
+    // .....-...|
+    // ..7#L..|..
+    // |.........
+    // ..||..-.-.
+    // ..........
+    // """
+    // _ = ""
 
     // input := """
     // F-7#F7
@@ -565,12 +554,18 @@ main :: proc() {
     // """
     // _ = ""
 
+    // input := """
+    // ##
+    // L#
+    // """
+    // _ = ""
+
     board := mainboard_parse(input)
     defer delete(board.traces)
 
-    mainboard_collapse(&board)
+    // mainboard_collapse(&board)
 
-    fmt.printfln("Part 1: %v", mainboard_get_print_time(board))
+    // fmt.printfln("Part 1: %v", mainboard_get_print_time(board))
 
     solver := solver_create(&board)
     defer solver_destroy(solver)
