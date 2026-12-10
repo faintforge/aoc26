@@ -7,7 +7,6 @@ import "core:log"
 import "core:os"
 import "core:slice"
 import "core:strings"
-import "core:terminal/ansi"
 import "core:testing"
 import "core:time"
 
@@ -41,7 +40,6 @@ Connection :: enum u8 {
     Left,
     Right,
 }
-
 
 Connection_Set :: struct {
     set: bit_set[Connection],
@@ -199,11 +197,20 @@ mainboard_get :: proc(board: Mainboard, x, y: int) -> (trace: Trace, connections
 }
 
 connections_to_trace :: proc(set: Connection_Set) -> Trace {
-    if card(set.set) != 2 {
+    if card(set.set) != 2 && card(set.is_trace) != 2 {
         return .Damaged
     }
 
     switch set.set {
+    case {.Left, .Right}: return .Horizontal
+    case {.Up, .Down}:    return .Vertical
+    case {.Right, .Down}: return .South_East
+    case {.Left, .Down}:  return .South_West
+    case {.Right, .Up}:   return .North_East
+    case {.Left, .Up}:    return .North_West
+    }
+
+    switch set.is_trace {
     case {.Left, .Right}: return .Horizontal
     case {.Up, .Down}:    return .Vertical
     case {.Right, .Down}: return .South_East
@@ -226,11 +233,12 @@ mainboard_collapse :: proc(board: ^Mainboard) {
                 }
 
                 new_trace := connections_to_trace(connections)
-                if new_trace != trace {
-                    updated = true
+                if new_trace == trace {
+                    continue
                 }
+                updated = true
 
-                board.traces[x+y*board.width] = new_trace
+                mainboard_set(board, new_trace, x, y)
             }
         }
 
@@ -275,12 +283,11 @@ trace_to_connections :: proc(trace: Trace) -> bit_set[Connection] {
     unreachable()
 }
 
-mainboard_valid_trace :: proc(board: Mainboard, x, y: int) -> bool {
+trace_satisfies_connections :: proc(trace: Trace, connections: Connection_Set) -> bool {
     // 1) Must connect to any neighboring trace
     // 2) May only connect to damaged after neighboring traces have been
     //    satisfied
 
-    trace, connections := mainboard_get(board, x, y)
     trace_conns := trace_to_connections(trace)
 
     if card(connections.is_trace) > 2 {
@@ -298,6 +305,10 @@ mainboard_valid_trace :: proc(board: Mainboard, x, y: int) -> bool {
     }
 
     return trace_conns <= connections.set
+}
+
+mainboard_valid_trace :: proc(board: Mainboard, x, y: int) -> bool {
+    return trace_satisfies_connections(mainboard_get(board, x, y))
 }
 
 Solver :: struct #all_or_none {
@@ -346,14 +357,26 @@ solver_destroy :: proc(solver: Solver) {
 
 solver_log :: proc(solver: Solver) {
     mainboard_print(solver.board^)
-    // log.debugf("pos = %v,%v", solver.x, solver.y)
-    // log.debugf("stack = %v", solver.stack)
-    // log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
+    log.debugf("pos = %v,%v", solver.x, solver.y)
+    log.debugf("stack = %v", solver.stack)
+    log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
 }
 
-solver_peek :: proc(solver: Solver) -> (trace: Trace, is_known: bool, is_walked: bool) {
+Peek :: struct #all_or_none {
+    trace: Trace,
+    is_known: bool,
+    is_walked: bool,
+    connections: Connection_Set,
+}
+
+solver_peek :: proc(solver: Solver) -> Peek {
     idx := solver.x+solver.y*solver.width
-    return solver.traces[idx], solver.is_known[idx], solver.is_walked[idx]
+    return {
+        solver.traces[idx],
+        solver.is_known[idx],
+        solver.is_walked[idx],
+        solver.connections[idx]
+    }
 }
 
 solver_valid_trace :: proc(solver: Solver) -> bool {
@@ -387,9 +410,8 @@ solver_backtrack :: proc(solver: ^Solver) {
 
         // log.debugf("Backtrack from %v,%v to %v,%v", solver.x, solver.y, prev.x, prev.y)
 
-        _, is_known, _ := solver_peek(solver^)
         solver.is_walked[solver.x+solver.y*solver.width] = false
-        if is_known {
+        if solver_peek(solver^).is_known {
             solver.x = prev.x
             solver.y = prev.y
             continue
@@ -403,14 +425,27 @@ solver_backtrack :: proc(solver: ^Solver) {
 }
 
 solver_next_trace :: proc(solver: ^Solver) {
-    trace, known, _ := solver_peek(solver^)
-    next_trace := cast(Trace) (int(trace)+1)
-    solver.just_backtracked = false
-    if int(next_trace) >= len(Trace) || known {
+    peek := solver_peek(solver^)
+    if peek.is_known {
         solver_backtrack(solver)
         return
     }
-    solver_set_trace(solver, next_trace)
+
+    trace := peek.trace
+    for {
+        trace = cast(Trace) (int(trace)+1)
+        if int(trace) >= len(Trace) {
+            solver_backtrack(solver)
+            return
+        }
+
+        if trace_satisfies_connections(trace, peek.connections) {
+            break
+        }
+    }
+
+    solver.just_backtracked = false
+    solver_set_trace(solver, trace)
 }
 
 solver_is_walked :: proc(solver: Solver, x, y: int) -> bool {
@@ -432,23 +467,27 @@ solver_walk_trace :: proc(solver: ^Solver) -> bool {
         .North_West  = {{-1, 0}, { 0, -1}},
     }
 
-    solver.is_walked[solver.x+solver.y*solver.width] = true
+    for {
+        solver.is_walked[solver.x+solver.y*solver.width] = true
 
-    trace, _, _ := solver_peek(solver^)
-    delta := walks[trace]
+        trace := solver_peek(solver^).trace
+        delta := walks[trace]
 
-    if !solver_is_walked(solver^, solver.x+delta[0].x, solver.y+delta[0].y) {
-        append(&solver.stack, {solver.x, solver.y})
-        solver.x += delta[0].x
-        solver.y += delta[0].y
-        return true
-    } else if !solver_is_walked(solver^, solver.x+delta[1].x, solver.y+delta[1].y) {
-        append(&solver.stack, {solver.x, solver.y})
-        solver.x += delta[1].x
-        solver.y += delta[1].y
-        return true
-    } else {
-        return false
+        if trace == .Damaged {
+            return true
+        }
+
+        if !solver_is_walked(solver^, solver.x+delta[0].x, solver.y+delta[0].y) {
+            append(&solver.stack, {solver.x, solver.y})
+            solver.x += delta[0].x
+            solver.y += delta[0].y
+        } else if !solver_is_walked(solver^, solver.x+delta[1].x, solver.y+delta[1].y) {
+            append(&solver.stack, {solver.x, solver.y})
+            solver.x += delta[1].x
+            solver.y += delta[1].y
+        } else {
+            return false
+        }
     }
 }
 
@@ -484,21 +523,14 @@ solver_run :: proc(solver: ^Solver) {
            2.2) fail to walk -> backtrack
      */
 
-    when ODIN_DEBUG {
-        fmt.print(
-            ansi.CSI + ansi.DECASB_ENTER +
-            ansi.CSI + ansi.DECTCEM_HIDE +
-            ansi.CSI + "2J"
-        )
-    }
     for i := 0;; i += 1 {
         when ODIN_DEBUG {
             if i % 1000000 == 0 {
                 log.debugf("iteration %v", i)
                 log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
-                // fmt.print(ansi.CSI + ansi.CUP)
-                // solver_log(solver^)
             }
+            // solver_log(solver^)
+            // time.sleep(100*time.Millisecond)
         }
 
         if !solver_valid_trace(solver^) {
@@ -515,9 +547,6 @@ solver_run :: proc(solver: ^Solver) {
         }
 
         solver_backtrack(solver)
-    }
-    when ODIN_DEBUG {
-        fmt.print(ansi.CSI + ansi.DECASB_EXIT + ansi.CSI + ansi.DECTCEM_SHOW)
     }
 }
 
@@ -545,27 +574,21 @@ main :: proc() {
     // _ = ""
 
     // input := """
-    // F-7#F7
-    // L.....
-    // F..JF.
+    // ...#..
+    // ......
+    // F...F.
     // L..7..
-    // F.....
-    // L-J#LJ
-    // """
-    // _ = ""
-
-    // input := """
-    // ##
-    // L#
+    // ......
+    // ...#..
     // """
     // _ = ""
 
     board := mainboard_parse(input)
     defer delete(board.traces)
 
-    // mainboard_collapse(&board)
+    mainboard_collapse(&board)
 
-    // fmt.printfln("Part 1: %v", mainboard_get_print_time(board))
+    fmt.printfln("Part 1: %v", mainboard_get_print_time(board))
 
     solver := solver_create(&board)
     defer solver_destroy(solver)
