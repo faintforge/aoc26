@@ -99,10 +99,17 @@ cell_to_rune :: proc(cell: Cell) -> rune {
     panic("How'd we get here?")
 }
 
+Propagation :: struct #all_or_none {
+    x, y: int,
+}
+
 Solver :: struct #all_or_none {
     width, height: int,
     cells: []Cell,
     island_id: int,
+    // Could this be a set? Yes. Why isn't it. One word: determinism.
+    forward_stack: [dynamic]Propagation,
+    backtrack_stack: [dynamic]Propagation,
 }
 
 solver_create :: proc(width, height: int, allocator := context.allocator) -> Solver {
@@ -117,11 +124,15 @@ solver_create :: proc(width, height: int, allocator := context.allocator) -> Sol
         height = height,
         cells = cells,
         island_id = 0,
+        forward_stack = make([dynamic]Propagation, allocator),
+        backtrack_stack = make([dynamic]Propagation, allocator),
     }
 }
 
 solver_destroy :: proc(solver: Solver) {
     delete(solver.cells)
+    delete(solver.forward_stack)
+    delete(solver.backtrack_stack)
 }
 
 solver_calculate_print_time :: proc(solver: Solver) -> int {
@@ -169,6 +180,9 @@ solver_print :: proc(solver: Solver, color := true) {
                 if card(cell.domain) == 2 || cell.island == OBSTRUCTION_ISLAND {
                     ISLAND_FACTOR :: 2*math.PI / 20
                     r, g, b := hsv_to_rgb8(f32(cell.island)*ISLAND_FACTOR, 0.75, 1.0)
+                    if cell.island == -1 {
+                        r, g, b = 255, 255, 255
+                    }
                     fmt.printf(
                         ansi.CSI + ansi.RESET + ansi.SGR +
                         ansi.CSI + ansi.FG_COLOR_24_BIT + ";%v;%v;%v" + ansi.SGR,
@@ -256,7 +270,12 @@ solver_update_cell :: proc(solver: ^Solver, x, y: int, new_state: Cell) {
     // Propagate constraints
     for dir in Direction {
         offset := DIRECTION_VECTOR[dir]
-        solver_apply_constraints_to_cell(solver, x+offset.x, y+offset.y)
+        if solver_is_in_bounds(solver^, x+offset.x, y+offset.y) {
+            append(&solver.forward_stack, {
+                x+offset.x,
+                y+offset.y,
+            })
+        }
     }
 }
 
@@ -336,9 +355,19 @@ solver_apply_constraints_to_cell :: proc(solver: ^Solver, x, y: int) {
 solver_apply_constraints_to_all :: proc(solver: ^Solver) {
     for y in 0..<solver.height {
         for x in 0..<solver.width {
-            solver_apply_constraints_to_cell(solver, x, y)
+            append(&solver.forward_stack, {x, y})
+            // solver_apply_constraints_to_cell(solver, x, y)
         }
     }
+}
+
+solver_step :: proc(solver: ^Solver) {
+    update, ok := pop_safe(&solver.forward_stack)
+    if !ok {
+        return
+    }
+
+    solver_apply_constraints_to_cell(solver, update.x, update.y)
 }
 
 main :: proc() {
@@ -377,6 +406,13 @@ main :: proc() {
     solver_print(solver)
 
     solver_apply_constraints_to_all(&solver)
+
+    i := 0
+    for len(solver.forward_stack) > 0 {
+        solver_step(&solver)
+        i += 1
+    }
+    fmt.printfln("Iterations: %v", i)
 
     fmt.println("Post")
     fmt.println(solver.island_id)
@@ -430,6 +466,11 @@ part1_works :: proc(t: ^testing.T) {
     for unit in cases {
         solver := solver_from_string(unit.input)
         solver_apply_constraints_to_all(&solver)
+
+        for len(solver.forward_stack) > 0 {
+            solver_step(&solver)
+        }
+
         testing.expect_value(t, solver_calculate_print_time(solver), unit.expected)
         solver_destroy(solver)
     }
