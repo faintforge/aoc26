@@ -5,11 +5,12 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:terminal/ansi"
+import "core:testing"
 
 /*
    GENERAL IDEA
    Backtracking constrint solver which uses islands of connected, satisfied
-   variables to find closed loops. A priority queue keeps track of variables
+   variables to find closed loops. A min heap keeps track of variables
    with smallest domains to minimize amount of checked branches.
 
    CONSTRAINTS
@@ -64,29 +65,6 @@ cell_is_satisfied :: proc(cell: Cell) -> bool {
     return card(cell.domain) == 2
 }
 
-Solver :: struct #all_or_none {
-    width, height: int,
-    cells: []Cell,
-}
-
-solver_create :: proc(width, height: int, allocator := context.allocator) -> Solver {
-    cells := make([]Cell, width*height, allocator)
-    slice.fill(cells, {
-        domain = ALL_DIRECTIONS,
-        island = -1,
-    })
-
-    return {
-        width = width,
-        height = height,
-        cells = cells,
-    }
-}
-
-solver_destroy :: proc(solver: Solver) {
-    delete(solver.cells)
-}
-
 cell_to_rune :: proc(cell: Cell) -> rune {
     if cell.island == OBSTRUCTION_ISLAND {
         // return '▇'
@@ -118,6 +96,56 @@ cell_to_rune :: proc(cell: Cell) -> rune {
     }
 
     panic("How'd we get here?")
+}
+
+Solver :: struct #all_or_none {
+    width, height: int,
+    cells: []Cell,
+    island_id: int,
+}
+
+solver_create :: proc(width, height: int, allocator := context.allocator) -> Solver {
+    cells := make([]Cell, width*height, allocator)
+    slice.fill(cells, {
+        domain = ALL_DIRECTIONS,
+        island = -1,
+    })
+
+    return {
+        width = width,
+        height = height,
+        cells = cells,
+        island_id = 0,
+    }
+}
+
+solver_destroy :: proc(solver: Solver) {
+    delete(solver.cells)
+}
+
+solver_calculate_print_time :: proc(solver: Solver) -> int {
+    time := 0
+    for y in 0..<solver.height {
+        for x in 0..<solver.width {
+            cell, ok := solver_get_cell(solver, x, y)
+            assert(ok, "something is really wrong")
+
+            position_factor := 1+y+x*1000
+
+            trace_time := 0
+            switch cell.domain {
+            case {.Up, .Down}: trace_time = 2
+            case {.Left, .Right}: trace_time = 3
+            case {.Down, .Right}: trace_time = 5
+            case {.Down, .Left}: trace_time = 7
+            case {.Up, .Right}: trace_time = 11
+            case {.Up, .Left}: trace_time = 13
+            }
+
+            time += trace_time * position_factor
+        }
+    }
+    return time
 }
 
 solver_print :: proc(solver: Solver, color := true) {
@@ -200,8 +228,6 @@ solver_update_cell :: proc(solver: ^Solver, x, y: int, new_state: Cell) {
         return
     }
 
-    // solver_propagate_constraints(solver, x, y, new_state)
-
     cell^ = new_state
 
     // Propagate constraints
@@ -255,32 +281,6 @@ solver_apply_constraints_to_all :: proc(solver: ^Solver) {
     }
 }
 
-solver_calculate_print_time :: proc(solver: Solver) -> int {
-    time := 0
-    for y in 0..<solver.height {
-        for x in 0..<solver.width {
-            cell, ok := solver_get_cell(solver, x, y)
-            assert(ok, "something is really wrong")
-
-            position_factor := 1+y+x*1000
-
-            trace_time := 0
-            switch cell.domain {
-            case {.Up, .Down}: trace_time = 2
-            case {.Left, .Right}: trace_time = 3
-            case {.Down, .Right}: trace_time = 5
-            case {.Down, .Left}: trace_time = 7
-            case {.Up, .Right}: trace_time = 11
-            case {.Up, .Left}: trace_time = 13
-            }
-
-            time += trace_time * position_factor
-        }
-    }
-
-    return time
-}
-
 main :: proc() {
     // input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
     // assert(err == nil)
@@ -321,4 +321,54 @@ main :: proc() {
     solver_print(solver)
 
     fmt.printfln("Part 1: %v", solver_calculate_print_time(solver))
+}
+
+@(test)
+part1_works :: proc(t: ^testing.T) {
+    cases := [?]struct {
+        input: string,
+        expected: int,
+    } {
+        {
+            input = """
+            F-7
+            |#|
+            L-J
+            """,
+            expected = 50104,
+        },
+        {
+            input = """
+            ...#..
+            ......
+            F...F.
+            L..7..
+            ......
+            ...#..
+            """,
+            expected = 290521,
+        },
+        {
+            input = """
+            ..........
+            .|.F..|...
+            ..|....-..
+            ...L.F-..J
+            L...#...-.
+            .....-...|
+            ..7#L..|..
+            |.........
+            ..||..-.-.
+            ..........
+            """,
+            expected = 1853455,
+        },
+    }
+
+    for unit in cases {
+        solver := solver_from_string(unit.input)
+        solver_apply_constraints_to_all(&solver)
+        testing.expect_value(t, solver_calculate_print_time(solver), unit.expected)
+        solver_destroy(solver)
+    }
 }
