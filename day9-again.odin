@@ -1,6 +1,7 @@
 package aoc26
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -148,13 +149,30 @@ solver_calculate_print_time :: proc(solver: Solver) -> int {
     return time
 }
 
+hsv_to_rgb8 :: proc(hue, saturation, value: f32) -> (r, g, b: u8) {
+    // https://en.wikipedia.org/wiki/HSL_and_HSV#HSV_to_RGB_alternative
+    f :: proc(n, h, s, v: f32) -> f32 {
+        k := math.mod(n + h/math.PI*3, 6)
+        return v - v*s*max(0, min(k, 4-k, 1))
+    }
+    r = u8(math.round(f(5, hue, saturation, value) * 255))
+    g = u8(math.round(f(3, hue, saturation, value) * 255))
+    b = u8(math.round(f(1, hue, saturation, value) * 255))
+    return r, g, b
+}
+
 solver_print :: proc(solver: Solver, color := true) {
     for y in 0..<solver.height {
         for x in 0..<solver.width {
             cell := solver.cells[x+y*solver.width]
             if color {
                 if card(cell.domain) == 2 || cell.island == OBSTRUCTION_ISLAND {
-                    fmt.print(ansi.CSI + ansi.RESET + ansi.SGR)
+                    ISLAND_FACTOR :: 2*math.PI / 20
+                    r, g, b := hsv_to_rgb8(f32(cell.island)*ISLAND_FACTOR, 0.75, 1.0)
+                    fmt.printf(
+                        ansi.CSI + ansi.RESET + ansi.SGR +
+                        ansi.CSI + ansi.FG_COLOR_24_BIT + ";%v;%v;%v" + ansi.SGR,
+                        r, g, b)
                 } else {
                     fmt.print(ansi.CSI + ansi.FAINT + ";" + ansi.FG_WHITE + ansi.SGR)
                 }
@@ -176,6 +194,11 @@ solver_get_cell :: proc(solver: Solver, x, y: int) -> (cell: Cell, ok: bool) {
         return INVALID_CELL, false
     }
     return solver.cells[x+y*solver.width], true
+}
+
+solver_get_cell_neighbor :: proc(solver: Solver, x, y: int, direction: Direction) -> (cell: Cell, ok: bool) {
+    offset := DIRECTION_VECTOR[direction]
+    return solver_get_cell(solver, x+offset.x, y+offset.y)
 }
 
 solver_get_cell_ptr :: proc(solver: ^Solver, x, y: int) -> (cell: ^Cell, ok: bool) {
@@ -238,8 +261,10 @@ solver_update_cell :: proc(solver: ^Solver, x, y: int, new_state: Cell) {
 }
 
 solver_apply_constraints_to_cell :: proc(solver: ^Solver, x, y: int) {
+    // TODO: Make this loop based instead of a recursive function calls
+
     cell, ok := solver_get_cell_ptr(solver, x, y)
-    if !ok {
+    if !ok || cell.island == OBSTRUCTION_ISLAND {
         return
     }
 
@@ -247,10 +272,8 @@ solver_apply_constraints_to_cell :: proc(solver: ^Solver, x, y: int) {
 
     satisfied_connected_neighbors: Direction_Set
     for dir in cell.domain {
-        offset := DIRECTION_VECTOR[dir]
         inverse := DIRECTION_INVERSE[dir]
-
-        neighbor, ok := solver_get_cell(solver^, x+offset.x, y+offset.y)
+        neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
 
         // Rule 4
         if !(ok && inverse in neighbor.domain) {
@@ -268,6 +291,43 @@ solver_apply_constraints_to_cell :: proc(solver: ^Solver, x, y: int) {
     // Rule 5
     if card(satisfied_connected_neighbors) == 2 {
         constrained.domain = satisfied_connected_neighbors
+    }
+
+    // Just became satisfied. Make sure neighbors aren't of the same island.
+    if !cell_is_satisfied(cell^) && cell_is_satisfied(constrained) {
+        neighboring_islands: [2]int
+        i := 0
+        for dir in constrained.domain {
+            neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
+            assert(ok)
+            neighboring_islands[i] = neighbor.island
+            i += 1
+        }
+
+        assert(neighboring_islands[0] == -1 || neighboring_islands[0] != neighboring_islands[1], "loop detected")
+    }
+
+    // Island coloring
+    if cell_is_satisfied(constrained) {
+        island := constrained.island
+        if island == -1 {
+            island = solver.island_id
+        }
+
+        for dir in constrained.domain {
+            neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
+            assert(ok, "satisfied cell must have 2 valid neighbors")
+            if neighbor.island == -1 {
+                continue
+            }
+            island = min(island, neighbor.island)
+        }
+
+        if island == solver.island_id {
+            solver.island_id += 1
+        }
+
+        constrained.island = island
     }
 
     solver_update_cell(solver, x, y, constrained)
@@ -313,11 +373,13 @@ main :: proc() {
     defer solver_destroy(solver)
 
     fmt.println("Pre")
+    fmt.println(solver.island_id)
     solver_print(solver)
 
     solver_apply_constraints_to_all(&solver)
 
     fmt.println("Post")
+    fmt.println(solver.island_id)
     solver_print(solver)
 
     fmt.printfln("Part 1: %v", solver_calculate_print_time(solver))
