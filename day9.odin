@@ -99,14 +99,14 @@ mainboard_print :: proc(board: Mainboard) {
         for x in 0..<board.width {
             trace, _ := mainboard_get(board, x, y)
             switch trace {
-            case .Obstruction: fmt.print('#')
-            case .Damaged:     fmt.print('.')
-            case .Vertical:    fmt.print('|')
-            case .Horizontal:  fmt.print('-')
-            case .South_East:  fmt.print('F')
-            case .South_West:  fmt.print('7')
-            case .North_East:  fmt.print('L')
-            case .North_West:  fmt.print('J')
+            case .Obstruction: fmt.print('▇')
+            case .Damaged:     fmt.print('·')
+            case .Vertical:    fmt.print('│')
+            case .Horizontal:  fmt.print('─')
+            case .South_East:  fmt.print('┌')
+            case .South_West:  fmt.print('┐')
+            case .North_East:  fmt.print('└')
+            case .North_West:  fmt.print('┘')
             }
         }
         fmt.println()
@@ -358,7 +358,7 @@ solver_destroy :: proc(solver: Solver) {
 solver_log :: proc(solver: Solver) {
     mainboard_print(solver.board^)
     log.debugf("pos = %v,%v", solver.x, solver.y)
-    log.debugf("stack = %v", solver.stack)
+    // log.debugf("stack = %v", solver.stack)
     log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
 }
 
@@ -530,7 +530,7 @@ solver_run :: proc(solver: ^Solver) {
                 log.debugf("walked = %v/%v", slice.count(solver.is_walked, true), solver.walkable_count)
             }
             // solver_log(solver^)
-            // time.sleep(100*time.Millisecond)
+            // time.sleep(10*time.Millisecond)
         }
 
         if !solver_valid_trace(solver^) {
@@ -557,7 +557,7 @@ main :: proc() {
     input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
     assert(err == nil)
     defer delete(input_raw)
-    input := string(input_raw)
+    // input := string(input_raw)
 
     // input := """
     // ..........
@@ -583,12 +583,26 @@ main :: proc() {
     // """
     // _ = ""
 
+    input := """
+    ........
+    ........
+    ........
+    ........
+    ........
+    ........
+    ........
+    ........
+    """
+    _ = ""
+
     board := mainboard_parse(input)
     defer delete(board.traces)
 
     mainboard_collapse(&board)
 
     fmt.printfln("Part 1: %v", mainboard_get_print_time(board))
+
+    mainboard_print(board)
 
     solver := solver_create(&board)
     defer solver_destroy(solver)
