@@ -1,5 +1,6 @@
 package aoc26
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -21,6 +22,12 @@ import "core:testing"
    4. Variable must share exactly 1 value with 2 neighboring variables
    5. Variable with 2 satisfied neighbors is satisfiedly connected.
       Removing all other connections.
+
+   UPDATED IDEA
+   Run in three steps.
+   - Set up initial state
+   - Collapse all knowable variables
+   - Backtracking guess-work
  */
 
 Direction :: enum {
@@ -52,6 +59,7 @@ DIRECTION_INVERSE := [Direction]Direction {
 
 Cell :: struct #all_or_none {
     domain: Direction_Set,
+    satisfied_neighbors: Direction_Set,
     island: int,
 }
 
@@ -59,6 +67,7 @@ OBSTRUCTION_ISLAND :: -42
 
 INVALID_CELL :: Cell {
     domain = {},
+    satisfied_neighbors = {},
     island = min(int),
 }
 
@@ -103,19 +112,31 @@ Propagation :: struct #all_or_none {
     x, y: int,
 }
 
+Possible_Changes :: struct #all_or_none {
+    x, y: int,
+    changes: int,
+}
+
+Diff :: struct #all_or_none {
+    x, y: int,
+    dir: Direction,
+}
+
 Solver :: struct #all_or_none {
     width, height: int,
     cells: []Cell,
-    island_id: int,
     // Could this be a set? Yes. Why isn't it. One word: determinism.
     forward_stack: [dynamic]Propagation,
-    backtrack_stack: [dynamic]Propagation,
+    backtrack_stack: [dynamic]Diff,
+
+    possible_changes: [dynamic]Possible_Changes,
 }
 
 solver_create :: proc(width, height: int, allocator := context.allocator) -> Solver {
     cells := make([]Cell, width*height, allocator)
     slice.fill(cells, {
         domain = ALL_DIRECTIONS,
+        satisfied_neighbors = {},
         island = -1,
     })
 
@@ -123,9 +144,9 @@ solver_create :: proc(width, height: int, allocator := context.allocator) -> Sol
         width = width,
         height = height,
         cells = cells,
-        island_id = 0,
         forward_stack = make([dynamic]Propagation, allocator),
-        backtrack_stack = make([dynamic]Propagation, allocator),
+        backtrack_stack = make([dynamic]Diff, allocator),
+        possible_changes = make([dynamic]Possible_Changes, allocator),
     }
 }
 
@@ -133,6 +154,7 @@ solver_destroy :: proc(solver: Solver) {
     delete(solver.cells)
     delete(solver.forward_stack)
     delete(solver.backtrack_stack)
+    delete(solver.possible_changes)
 }
 
 solver_calculate_print_time :: proc(solver: Solver) -> int {
@@ -178,7 +200,7 @@ solver_print :: proc(solver: Solver, color := true) {
             cell := solver.cells[x+y*solver.width]
             if color {
                 if card(cell.domain) == 2 || cell.island == OBSTRUCTION_ISLAND {
-                    ISLAND_FACTOR :: 2*math.PI / 20
+                    ISLAND_FACTOR :: 2*math.PI / 10
                     r, g, b := hsv_to_rgb8(f32(cell.island)*ISLAND_FACTOR, 0.75, 1.0)
                     if cell.island == -1 {
                         r, g, b = 255, 255, 255
@@ -239,7 +261,7 @@ solver_from_string :: proc(str: string, allocator := context.allocator) -> Solve
             cell, ok := solver_get_cell_ptr(&solver, x, y)
             assert(ok, "how'd this even happen?")
             switch c {
-            case '#': cell^ = {domain={}, island=OBSTRUCTION_ISLAND}
+            case '#': cell^ = {domain={}, satisfied_neighbors={}, island=OBSTRUCTION_ISLAND}
             case '.':
             case '|': cell.domain = {.Up, .Down}
             case '-': cell.domain = {.Left, .Right}
@@ -257,124 +279,233 @@ solver_from_string :: proc(str: string, allocator := context.allocator) -> Solve
     return solver
 }
 
-solver_update_cell :: proc(solver: ^Solver, x, y: int, new_state: Cell) {
-    cell, ok := solver_get_cell_ptr(solver, x, y)
-    assert(ok, "don't update non-existant cells, please")
+solver_collapse :: proc(solver: ^Solver) -> bool {
+    // Collapse variables
+    for {
+        finished := true
+        for y in 0..<solver.height {
+            for x in 0..<solver.width {
+                cell, _ := solver_get_cell_ptr(solver, x, y)
+                new_state := cell^
 
-    if cell^ == new_state {
-        return
-    }
+                for dir in cell.domain {
+                    neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
+                    inverse := DIRECTION_INVERSE[dir]
+                    if !ok || !(inverse in neighbor.domain) {
+                        new_state.domain -= {dir}
+                        continue
+                    }
 
-    cell^ = new_state
+                    if cell_is_satisfied(neighbor) {
+                        new_state.satisfied_neighbors += {dir}
+                    }
+                }
 
-    // Propagate constraints
-    for dir in Direction {
-        offset := DIRECTION_VECTOR[dir]
-        if solver_is_in_bounds(solver^, x+offset.x, y+offset.y) {
-            append(&solver.forward_stack, {
-                x+offset.x,
-                y+offset.y,
-            })
-        }
-    }
-}
+                if card(new_state.satisfied_neighbors) == 2 {
+                    new_state.domain = new_state.satisfied_neighbors
+                }
 
-solver_apply_constraints_to_cell :: proc(solver: ^Solver, x, y: int) {
-    // TODO: Make this loop based instead of a recursive function calls
-
-    cell, ok := solver_get_cell_ptr(solver, x, y)
-    if !ok || cell.island == OBSTRUCTION_ISLAND {
-        return
-    }
-
-    constrained := cell^
-
-    satisfied_connected_neighbors: Direction_Set
-    for dir in cell.domain {
-        inverse := DIRECTION_INVERSE[dir]
-        neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
-
-        // Rule 4
-        if !(ok && inverse in neighbor.domain) {
-            constrained.domain -= {dir}
-        }
-
-        // Rule 5 set up
-        if cell_is_satisfied(neighbor) && inverse in neighbor.domain {
-            satisfied_connected_neighbors += {dir}
-        }
-    }
-
-    assert(card(satisfied_connected_neighbors) <= 2)
-
-    // Rule 5
-    if card(satisfied_connected_neighbors) == 2 {
-        constrained.domain = satisfied_connected_neighbors
-    }
-
-    // Just became satisfied. Make sure neighbors aren't of the same island.
-    if !cell_is_satisfied(cell^) && cell_is_satisfied(constrained) {
-        neighboring_islands: [2]int
-        i := 0
-        for dir in constrained.domain {
-            neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
-            assert(ok)
-            neighboring_islands[i] = neighbor.island
-            i += 1
-        }
-
-        assert(neighboring_islands[0] == -1 || neighboring_islands[0] != neighboring_islands[1], "loop detected")
-    }
-
-    // Island coloring
-    if cell_is_satisfied(constrained) {
-        island := constrained.island
-        if island == -1 {
-            island = solver.island_id
-        }
-
-        for dir in constrained.domain {
-            neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
-            assert(ok, "satisfied cell must have 2 valid neighbors")
-            if neighbor.island == -1 {
-                continue
+                if new_state != cell^ {
+                    cell^ = new_state
+                    finished = false
+                }
             }
-            island = min(island, neighbor.island)
         }
 
-        if island == solver.island_id {
-            solver.island_id += 1
+        if finished {
+            break
         }
-
-        constrained.island = island
     }
 
-    solver_update_cell(solver, x, y, constrained)
-}
+    // Find islands
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    stack := make([dynamic][2]int, context.temp_allocator)
 
-solver_apply_constraints_to_all :: proc(solver: ^Solver) {
+    island_count := 0
     for y in 0..<solver.height {
         for x in 0..<solver.width {
-            append(&solver.forward_stack, {x, y})
-            // solver_apply_constraints_to_cell(solver, x, y)
+            cell, _ := solver_get_cell_ptr(solver, x, y)
+            if !cell_is_satisfied(cell^) || cell.island >= 0 {
+                continue
+            }
+
+            append(&stack, [2]int{x,y})
+            for len(stack) > 0 {
+                pos := pop(&stack)
+                curr, ok := solver_get_cell_ptr(solver, pos.x, pos.y)
+                assert(ok)
+                if curr.island != -1 {
+                    continue
+                }
+
+                curr.island = island_count
+
+                for dir in curr.satisfied_neighbors {
+                    offset := DIRECTION_VECTOR[dir]
+                    append(&stack, pos+offset)
+                }
+            }
+
+            island_count += 1
         }
     }
+
+    return true
 }
 
-solver_step :: proc(solver: ^Solver) {
-    update, ok := pop_safe(&solver.forward_stack)
-    if !ok {
-        return
-    }
-
-    solver_apply_constraints_to_cell(solver, update.x, update.y)
-}
+// solver_update_cell :: proc(solver: ^Solver, x, y: int, new_state: Cell) {
+//     cell, ok := solver_get_cell_ptr(solver, x, y)
+//     assert(ok, "don't update non-existant cells, please")
+//
+//     if cell.domain == new_state.domain &&
+//         cell.island == new_state.island {
+//         return
+//     }
+//
+//     cell^ = new_state
+//     append(&solver.backtrack_stack, {
+//     })
+//
+//     // Propagate constraints
+//     for dir in Direction {
+//         offset := DIRECTION_VECTOR[dir]
+//         if solver_is_in_bounds(solver^, x+offset.x, y+offset.y) {
+//             append(&solver.forward_stack, {
+//                 x+offset.x,
+//                 y+offset.y,
+//             })
+//         }
+//     }
+// }
+//
+// // TODO: Break this up into smaller functions
+// solver_apply_constraints_to_cell :: proc(solver: ^Solver, x, y: int) {
+//     cell, ok := solver_get_cell_ptr(solver, x, y)
+//     if !ok || cell.island == OBSTRUCTION_ISLAND {
+//         return
+//     }
+//
+//     constrained := cell^
+//
+//     constrained.satisfied_neighbors = {}
+//     for dir in cell.domain {
+//         inverse := DIRECTION_INVERSE[dir]
+//         neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
+//
+//         // Rule 4
+//         if !(ok && inverse in neighbor.domain) {
+//             constrained.domain -= {dir}
+//         }
+//
+//         // Rule 5 set up
+//         if cell_is_satisfied(neighbor) && inverse in neighbor.domain {
+//             constrained.satisfied_neighbors += {dir}
+//         }
+//     }
+//
+//     assert(card(constrained.satisfied_neighbors) <= 2)
+//
+//     // Rule 5
+//     if card(constrained.satisfied_neighbors) == 2 {
+//         constrained.domain = constrained.satisfied_neighbors
+//     }
+//
+//     // Just became satisfied. Make sure neighbors aren't of the same island.
+//     if !cell_is_satisfied(cell^) && cell_is_satisfied(constrained) {
+//         neighboring_islands: [2]int
+//         i := 0
+//         for dir in constrained.domain {
+//             neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
+//             assert(ok)
+//             neighboring_islands[i] = neighbor.island
+//             i += 1
+//         }
+//
+//         assert(neighboring_islands[0] == -1 || neighboring_islands[0] != neighboring_islands[1], "loop detected")
+//     }
+//
+//     // Island coloring
+//     if cell_is_satisfied(constrained) {
+//         island := constrained.island
+//         if island == -1 {
+//             island = solver.island_id
+//         }
+//
+//         for dir in constrained.domain {
+//             neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
+//             assert(ok, "satisfied cell must have 2 valid neighbors")
+//             if neighbor.island == -1 {
+//                 continue
+//             }
+//             island = min(island, neighbor.island)
+//         }
+//
+//         if island == solver.island_id {
+//             solver.island_id += 1
+//         }
+//
+//         constrained.island = island
+//     }
+//
+//     // TODO: First, make it exist. Then, make it good. This dynamic array
+//     // implementation is disgusting, I know, but it allows for faster
+//     // iteration.
+//     for choice, i in solver.possible_changes {
+//         if choice.x != x || choice.y != y {
+//             continue
+//         }
+//
+//         ordered_remove(&solver.possible_changes, i)
+//         break
+//     }
+//
+//     if !cell_is_satisfied(cell^) {
+//         changes := Possible_Changes {
+//             x = x,
+//             y = y,
+//             changes = card(cell.domain - cell.satisfied_neighbors),
+//         }
+//
+//         inserted := false
+//         for choice, i in solver.possible_changes {
+//             if changes.changes < choice.changes {
+//                 inject_at(&solver.possible_changes, i, changes)
+//                 inserted = true
+//                 break
+//             }
+//         }
+//
+//         if !inserted {
+//             append(&solver.possible_changes, changes)
+//         }
+//     }
+//
+//     solver_update_cell(solver, x, y, constrained)
+// }
+//
+// solver_apply_constraints_to_all :: proc(solver: ^Solver) {
+//     for y in 0..<solver.height {
+//         for x in 0..<solver.width {
+//             append(&solver.forward_stack, {x, y})
+//             // solver_apply_constraints_to_cell(solver, x, y)
+//         }
+//     }
+// }
+//
+// solver_step :: proc(solver: ^Solver) {
+//     update, ok := pop_safe(&solver.forward_stack)
+//     if !ok {
+//         return
+//     }
+//
+//     solver_apply_constraints_to_cell(solver, update.x, update.y)
+// }
 
 main :: proc() {
-    // input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
-    // assert(err == nil)
-    // defer delete(input_raw)
-    // input := string(input_raw)
+    input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
+    assert(err == nil)
+    defer delete(input_raw)
+    input := string(input_raw)
 
     // input := """
     // ...#..
@@ -385,38 +516,49 @@ main :: proc() {
     // ...#..
     // """
 
-    input := """
-    ..........
-    .|.F..|...
-    ..|....-..
-    ...L.F-..J
-    L...#...-.
-    .....-...|
-    ..7#L..|..
-    |.........
-    ..||..-.-.
-    ..........
-    """
+    // input := """
+    // ..........
+    // .|.F..|...
+    // ..|....-..
+    // ...L.F-..J
+    // L...#...-.
+    // .....-...|
+    // ..7#L..|..
+    // |.........
+    // ..||..-.-.
+    // ..........
+    // """
+
+    // input := """
+    // .-.
+    // |#|
+    // .-.
+    // """
 
     solver := solver_from_string(input)
     defer solver_destroy(solver)
 
-    fmt.println("Pre")
-    fmt.println(solver.island_id)
+    fmt.println("Initial")
     solver_print(solver)
 
-    solver_apply_constraints_to_all(&solver)
+    solver_collapse(&solver)
 
-    i := 0
-    for len(solver.forward_stack) > 0 {
-        solver_step(&solver)
-        i += 1
-    }
-    fmt.printfln("Iterations: %v", i)
-
-    fmt.println("Post")
-    fmt.println(solver.island_id)
+    fmt.println("Collapsed")
     solver_print(solver)
+
+    // solver_apply_constraints_to_all(&solver)
+
+    // i := 0
+    // for len(solver.forward_stack) > 0 {
+    //     solver_step(&solver)
+    //     i += 1
+    // }
+
+    // fmt.println("Post")
+    // solver_print(solver)
+    // fmt.printfln("Iterations: %v", i)
+    // fmt.printfln("Max island id: %v", solver.island_id)
+    // fmt.println()
 
     fmt.printfln("Part 1: %v", solver_calculate_print_time(solver))
 }
@@ -465,12 +607,7 @@ part1_works :: proc(t: ^testing.T) {
 
     for unit in cases {
         solver := solver_from_string(unit.input)
-        solver_apply_constraints_to_all(&solver)
-
-        for len(solver.forward_stack) > 0 {
-            solver_step(&solver)
-        }
-
+        solver_collapse(&solver)
         testing.expect_value(t, solver_calculate_print_time(solver), unit.expected)
         solver_destroy(solver)
     }
