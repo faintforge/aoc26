@@ -1,12 +1,11 @@
 package aoc26
 
-import "core:log"
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:math"
 import "core:os"
 import "core:slice"
-import "core:slice/heap"
 import "core:strings"
 import "core:terminal/ansi"
 import "core:testing"
@@ -112,15 +111,16 @@ cell_to_rune :: proc(cell: Cell) -> rune {
     panic("How'd we get here?")
 }
 
-Diff :: struct #all_or_none {
+Snapshot :: struct #all_or_none {
     x, y: int,
-    dir: Direction,
+    old_cell: Cell,
+    from_propagation: bool,
 }
 
 Solver :: struct #all_or_none {
     width, height: int,
     cells: []Cell,
-    backtrack_stack: [dynamic]Diff,
+    backtrack_stack: [dynamic]Snapshot,
     island_count: int,
     obstruction_count: int,
 }
@@ -138,7 +138,7 @@ solver_create :: proc(width, height: int, allocator := context.allocator) -> Sol
         width = width,
         height = height,
         cells = cells,
-        backtrack_stack = make([dynamic]Diff, allocator),
+        backtrack_stack = make([dynamic]Snapshot, allocator),
         island_count = 0,
         obstruction_count = 0,
     }
@@ -399,18 +399,22 @@ solver_apply_constraints :: proc(solver: ^Solver, x, y: int) -> bool {
             neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
             if !neighbor_ok || !(DIRECTION_INVERSE[dir] in neighbor.domain) {
                 constrained.domain -= {dir}
+                constrained.values -= {dir}
                 continue
-            } else {
-                constrained.domain += {dir}
             }
 
             if cell_is_satisfied(neighbor) {
                 constrained.satisfied_neighbors += {dir}
+                constrained.values -= {dir}
             }
         }
 
         // Only have two satisfied neighbors
         nr_satisfied_neighbors := card(constrained.satisfied_neighbors)
+        if nr_satisfied_neighbors > 2 {
+            solver_print(solver^)
+            log.debug(pos)
+        }
         assert(nr_satisfied_neighbors <= 2)
         if nr_satisfied_neighbors == 2 {
             constrained.domain = constrained.satisfied_neighbors
@@ -419,7 +423,7 @@ solver_apply_constraints :: proc(solver: ^Solver, x, y: int) -> bool {
         if cell_is_satisfied(constrained) {
             // Just satisfied. Pick an island.
             if !cell_is_satisfied(cell^) {
-                fmt.assertf(constrained.island == -1, "cell %v already has an island", pos)
+                fmt.assertf(constrained.island == -1, "cell %v already has an island: %v", pos, cell)
 
                 if nr_satisfied_neighbors == 2 {
                     // No loops. Don't connect island to itself.
@@ -431,41 +435,41 @@ solver_apply_constraints :: proc(solver: ^Solver, x, y: int) -> bool {
                     }
 
                     if islands[0] == islands[1] {
+                        // log.debug("Loop detected", pos)
                         return false
                     }
 
                     constrained.island = min(islands[0], islands[1])
-                } else {
+                } else if nr_satisfied_neighbors == 1 {
                     for dir in constrained.satisfied_neighbors {
                         neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
                         assert(neighbor_ok)
                         constrained.island = neighbor.island
                     }
-                }
-            } else {
-                if constrained.island == -1 {
+                } else {
                     constrained.island = solver.island_count
                     solver.island_count += 1
                 }
-
+            } else {
+                // Join with other islands
+                assert(constrained.island != -1)
                 for dir in cell.satisfied_neighbors {
                     neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
                     assert(neighbor_ok)
 
-
                     constrained.island = min(neighbor.island, constrained.island)
                 }
             }
-        } else {
-            constrained.island = -1
         }
-
 
         // Propagate to neighbors
         if constrained != cell^ {
-            // domain_diff := cell.domain - constrained.domain
-            // constrained.values -= cell.satisfied_neighbors
-
+            append(&solver.backtrack_stack, {
+                x = pos.x,
+                y = pos.y,
+                old_cell = cell^,
+                from_propagation = true,
+            })
             cell^ = constrained
 
             for dir in Direction {
@@ -490,8 +494,8 @@ solver_is_consistent :: proc(solver: Solver) -> bool {
             card(cell.domain) != 2 ||
             card(cell.satisfied_neighbors) != 2 ||
             cell.domain != cell.satisfied_neighbors ||
-            cell.island == -1 {
-            log.debug("One of a lot of shit", x, y, cell, visited[x+y*solver.width])
+            cell.island != 0 {
+            // log.debug("One of a lot of shit", x, y, cell, visited[x+y*solver.width])
             return false
         }
 
@@ -502,6 +506,7 @@ solver_is_consistent :: proc(solver: Solver) -> bool {
         }
 
         prev_x, prev_y := x, y
+        offsets_added := 0
         for dir in cell.domain {
             offset := DIRECTION_VECTOR[dir]
             if visited[x+offset.x+(y+offset.y)*solver.width] {
@@ -514,8 +519,25 @@ solver_is_consistent :: proc(solver: Solver) -> bool {
         }
 
         if prev_x == x && prev_y == y {
-            log.debug("Failed to move!")
+            // log.debug("Failed to move!")
             return false
+        }
+    }
+}
+
+solver_backtrack :: proc(solver: ^Solver) {
+    for {
+        snap, ok := pop_safe(&solver.backtrack_stack)
+        if !ok {
+            panic("What do we do now?")
+        }
+
+        cell, cell_ok := solver_get_cell_ptr(solver, snap.x, snap.y)
+        assert(cell_ok)
+        cell^ = snap.old_cell
+
+        if !snap.from_propagation {
+            break
         }
     }
 }
@@ -527,7 +549,7 @@ solver_step :: proc(solver: ^Solver) -> bool {
     outer: for y in 0..<solver.height {
         for x in 0..<solver.width {
             cell, _ := solver_get_cell(solver^, x, y)
-            if cell_is_satisfied(cell) {
+            if cell_is_satisfied(cell) || card(cell.values) == 0 {
                 continue
             }
 
@@ -549,11 +571,10 @@ solver_step :: proc(solver: ^Solver) -> bool {
             fmt.println("Consistent!")
             return true
         } else {
-            // TODO: Backtrack
+            // solver_backtrack(solver)
             panic("We haven't learned this yet!")
         }
     }
-    // assert(ok, "no valid cell found")
 
     // Choosing which option to take could use some more sophisticated
     // heuristic if optimization is needed.
@@ -563,23 +584,27 @@ solver_step :: proc(solver: ^Solver) -> bool {
         break
     }
 
-    cell.domain -= {option}
     cell.values -= {option}
-    assert(card(cell.satisfied_neighbors) == 1)
+    append(&solver.backtrack_stack, {
+        x = x,
+        y = y,
+        old_cell = cell^,
+        from_propagation = false,
+    })
+
+    cell.domain -= {option}
+    fmt.assertf(card(cell.satisfied_neighbors) == 1, "%v %v %v", cell, x, y)
     for dir in cell.satisfied_neighbors {
         neighbor, ok := solver_get_cell_neighbor(solver^, x, y, dir)
-        assert(ok && neighbor.island != -1)
+        fmt.assertf(ok && neighbor.island != -1, "%v %v %v", cell, x, y)
         cell.island = neighbor.island
     }
 
-    if solver_apply_constraints(solver, x, y) {
-        fmt.println("Valid choice")
-        append(&solver.backtrack_stack, {x, y, option})
+    if !solver_apply_constraints(solver, x, y) {
+        fmt.printfln("Removing %v at %v,%v was not a valid choice", option, x, y)
+        solver_backtrack(solver)
     } else {
-        fmt.println("Not a valid choice")
-        cell.domain += {option}
-        cell.island = -1
-        solver_apply_constraints(solver, x, y)
+        fmt.printfln("Removing %v at %v,%v was a valid choice", option, x, y)
     }
 
     return false
@@ -588,10 +613,10 @@ solver_step :: proc(solver: ^Solver) -> bool {
 main :: proc() {
     context.logger = log.create_console_logger()
 
-    // input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
-    // assert(err == nil)
-    // defer delete(input_raw)
-    // input := string(input_raw)
+    input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
+    assert(err == nil)
+    defer delete(input_raw)
+    input := string(input_raw)
 
     // input := """
     // ...#..
@@ -602,18 +627,18 @@ main :: proc() {
     // ...#..
     // """
 
-    input := """
-    ..........
-    .|.F..|...
-    ..|....-..
-    ...L.F-..J
-    L...#...-.
-    .....-...|
-    ..7#L..|..
-    |.........
-    ..||..-.-.
-    ..........
-    """
+    // input := """
+    // ..........
+    // .|.F..|...
+    // ..|....-..
+    // ...L.F-..J
+    // L...#...-.
+    // .....-...|
+    // ..7#L..|..
+    // |.........
+    // ..||..-.-.
+    // ..........
+    // """
 
     solver := solver_from_string(input)
     defer solver_destroy(solver)
@@ -625,19 +650,26 @@ main :: proc() {
     fmt.println("Collapsed")
     solver_print(solver)
 
-    for !solver_step(&solver) {
-        fmt.println("Stepped")
-        solver_print(solver)
-    }
-
-    for y in 0..<solver.height {
-        for x in 0..<solver.width {
-            fmt.printf("% 2v ", card(solver.cells[x+y*solver.width].values))
-        }
-        fmt.println()
-    }
-
     fmt.printfln("Part 1: %v", solver_calculate_print_time(solver))
+
+    for i := 0;; i += 1{
+        fmt.println("Step", i)
+        if solver_step(&solver) {
+            break
+        }
+        // fmt.println("Stepped")
+        // solver_print(solver)
+    }
+
+    solver_print(solver)
+    fmt.printfln("Part 2: %v", solver_calculate_print_time(solver))
+
+    // for y in 0..<solver.height {
+    //     for x in 0..<solver.width {
+    //         fmt.printf("%v ", card(solver.cells[x+y*solver.width].values))
+    //     }
+    //     fmt.println()
+    // }
 }
 
 @(test)
