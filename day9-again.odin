@@ -10,6 +10,8 @@ import "core:strings"
 import "core:terminal/ansi"
 import "core:testing"
 
+import sdl "vendor:sdl3"
+
 /*
    GENERAL IDEA
    Backtracking constrint solver which uses islands of connected, satisfied
@@ -115,6 +117,7 @@ Snapshot :: struct #all_or_none {
     x, y: int,
     old_cell: Cell,
     from_propagation: bool,
+    removed: Direction,
 }
 
 Solver :: struct #all_or_none {
@@ -378,105 +381,121 @@ solver_collapse :: proc(solver: ^Solver) -> bool {
     return true
 }
 
-solver_apply_constraints :: proc(solver: ^Solver, x, y: int) -> bool {
-    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-    stack := make([dynamic][2]int, context.temp_allocator)
-    for dir in Direction {
-        append(&stack, [2]int{x,y}+DIRECTION_VECTOR[dir])
+stack: [dynamic; 1024][2]int
+
+solver_apply_constraints :: proc(solver: ^Solver) -> bool {
+    pos := pop(&stack)
+    cell, ok := solver_get_cell_ptr(solver, pos.x, pos.y)
+    if !ok {
+        return true
     }
 
-    for len(stack) > 0 {
-        pos := pop(&stack)
-        cell, ok := solver_get_cell_ptr(solver, pos.x, pos.y)
-        if !ok {
+    constrained := cell^
+
+    // Only connect to connecting neighbors
+    for dir in Direction {
+        neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
+        if !neighbor_ok || !(DIRECTION_INVERSE[dir] in neighbor.domain) {
+            constrained.domain -= {dir}
+            constrained.values -= {dir}
             continue
         }
 
-        constrained := cell^
-
-        // Only connect to connecting neighbors
-        for dir in Direction {
-            neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
-            if !neighbor_ok || !(DIRECTION_INVERSE[dir] in neighbor.domain) {
-                constrained.domain -= {dir}
-                constrained.values -= {dir}
-                continue
-            }
-
-            if cell_is_satisfied(neighbor) {
-                constrained.satisfied_neighbors += {dir}
-                constrained.values -= {dir}
-            }
+        if cell_is_satisfied(neighbor) {
+            constrained.satisfied_neighbors += {dir}
+            constrained.values -= {dir}
         }
+    }
 
-        // Only have two satisfied neighbors
-        nr_satisfied_neighbors := card(constrained.satisfied_neighbors)
-        if nr_satisfied_neighbors > 2 {
-            solver_print(solver^)
-            log.debug(pos)
-        }
-        assert(nr_satisfied_neighbors <= 2)
-        if nr_satisfied_neighbors == 2 {
-            constrained.domain = constrained.satisfied_neighbors
-        }
+    // Only have two satisfied neighbors
+    nr_satisfied_neighbors := card(constrained.satisfied_neighbors)
+    if nr_satisfied_neighbors > 2 {
+        solver_print(solver^)
+        log.debug(pos)
+    }
+    assert(nr_satisfied_neighbors <= 2)
+    if nr_satisfied_neighbors == 2 {
+        constrained.domain = constrained.satisfied_neighbors
+    }
 
-        if cell_is_satisfied(constrained) {
-            // Just satisfied. Pick an island.
-            if !cell_is_satisfied(cell^) {
-                fmt.assertf(constrained.island == -1, "cell %v already has an island: %v", pos, cell)
+    if cell_is_satisfied(constrained) {
+        // Just satisfied. Pick an island.
+        if !cell_is_satisfied(cell^) {
+            fmt.assertf(constrained.island == -1, "cell %v already has an island: %v", pos, cell)
 
-                if nr_satisfied_neighbors == 2 {
-                    // No loops. Don't connect island to itself.
-                    islands: [dynamic; 2]int
-                    for dir in constrained.satisfied_neighbors {
-                        neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
-                        assert(neighbor_ok)
-                        append(&islands, neighbor.island)
-                    }
-
-                    if islands[0] == islands[1] {
-                        // log.debug("Loop detected", pos)
-                        return false
-                    }
-
-                    constrained.island = min(islands[0], islands[1])
-                } else if nr_satisfied_neighbors == 1 {
-                    for dir in constrained.satisfied_neighbors {
-                        neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
-                        assert(neighbor_ok)
-                        constrained.island = neighbor.island
-                    }
-                } else {
-                    constrained.island = solver.island_count
-                    solver.island_count += 1
-                }
-            } else {
-                // Join with other islands
-                assert(constrained.island != -1)
-                for dir in cell.satisfied_neighbors {
+            if nr_satisfied_neighbors == 2 {
+                // No loops. Don't connect island to itself.
+                islands: [dynamic; 2]int
+                for dir in constrained.satisfied_neighbors {
                     neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
                     assert(neighbor_ok)
+                    append(&islands, neighbor.island)
+                }
 
-                    constrained.island = min(neighbor.island, constrained.island)
+                if islands[0] == islands[1] {
+                    // log.debug("Loop detected", pos)
+                    return false
+                }
+
+                constrained.island = min(islands[0], islands[1])
+            } else if nr_satisfied_neighbors == 1 {
+                for dir in constrained.satisfied_neighbors {
+                    neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
+                    assert(neighbor_ok)
+                    constrained.island = neighbor.island
+                }
+            } else {
+                constrained.island = solver.island_count
+                solver.island_count += 1
+            }
+        } else {
+            // TODO: It successfully avoids other islands, there is, however,
+            // one slight issue. The last connecting piece that finishes the
+            // loop is now an invalid variable. There needs to be some special
+            // case handling for this.
+
+            // Join with other islands
+            assert(constrained.island != -1)
+            if nr_satisfied_neighbors == 2 {
+                // No loops. Don't connect island to itself.
+                islands: [dynamic; 2]int
+                for dir in constrained.satisfied_neighbors {
+                    neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
+                    assert(neighbor_ok)
+                    append(&islands, neighbor.island)
+                }
+
+                if constrained.island != islands[0] && islands[0] == islands[1] {
+                    log.debug("Loop detected", pos)
+                    return false
+                }
+
+                constrained.island = min(constrained.island, islands[0], islands[1])
+            } else if nr_satisfied_neighbors == 1 {
+                for dir in constrained.satisfied_neighbors {
+                    neighbor, neighbor_ok := solver_get_cell_neighbor(solver^, pos.x, pos.y, dir)
+                    assert(neighbor_ok)
+                    constrained.island = min(constrained.island, neighbor.island)
                 }
             }
         }
+    }
 
-        // Propagate to neighbors
-        if constrained != cell^ {
-            append(&solver.backtrack_stack, {
-                x = pos.x,
-                y = pos.y,
-                old_cell = cell^,
-                from_propagation = true,
-            })
-            cell^ = constrained
+    // Propagate to neighbors
+    if constrained != cell^ {
+        append(&solver.backtrack_stack, {
+            x = pos.x,
+            y = pos.y,
+            old_cell = cell^,
+            from_propagation = true,
+            removed = {},
+        })
+        cell^ = constrained
 
-            for dir in Direction {
-                append(&stack, pos+DIRECTION_VECTOR[dir])
-            }
-            append(&stack, pos)
+        for dir in Direction {
+            append(&stack, pos+DIRECTION_VECTOR[dir])
         }
+        append(&stack, pos)
     }
 
     return true
@@ -525,7 +544,7 @@ solver_is_consistent :: proc(solver: Solver) -> bool {
     }
 }
 
-solver_backtrack :: proc(solver: ^Solver) {
+solver_backtrack :: proc(solver: ^Solver) -> Snapshot {
     for {
         snap, ok := pop_safe(&solver.backtrack_stack)
         if !ok {
@@ -537,12 +556,20 @@ solver_backtrack :: proc(solver: ^Solver) {
         cell^ = snap.old_cell
 
         if !snap.from_propagation {
-            break
+            return snap
         }
     }
 }
 
 solver_step :: proc(solver: ^Solver) -> bool {
+    if len(stack) > 0 {
+        if !solver_apply_constraints(solver) {
+            snap := solver_backtrack(solver)
+            fmt.printfln("Removing %v at %v,%v was not a valid choice", snap.removed, snap.x, snap.y)
+        }
+        return false
+    }
+
     // Find a cell with minimum entropy. This could be optimized if need be.
     best_option := [2]int {-1, -1}
     best_entropy := max(int)
@@ -590,6 +617,7 @@ solver_step :: proc(solver: ^Solver) -> bool {
         y = y,
         old_cell = cell^,
         from_propagation = false,
+        removed = option,
     })
 
     cell.domain -= {option}
@@ -600,12 +628,10 @@ solver_step :: proc(solver: ^Solver) -> bool {
         cell.island = neighbor.island
     }
 
-    if !solver_apply_constraints(solver, x, y) {
-        fmt.printfln("Removing %v at %v,%v was not a valid choice", option, x, y)
-        solver_backtrack(solver)
-    } else {
-        fmt.printfln("Removing %v at %v,%v was a valid choice", option, x, y)
+    for dir in Direction {
+        append(&stack, [2]int{x,y}+DIRECTION_VECTOR[dir])
     }
+    append(&stack, {x,y})
 
     return false
 }
@@ -613,10 +639,10 @@ solver_step :: proc(solver: ^Solver) -> bool {
 main :: proc() {
     context.logger = log.create_console_logger()
 
-    input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
-    assert(err == nil)
-    defer delete(input_raw)
-    input := string(input_raw)
+    // input_raw, err := os.read_entire_file("day9-input.txt", context.allocator)
+    // assert(err == nil)
+    // defer delete(input_raw)
+    // input := string(input_raw)
 
     // input := """
     // ...#..
@@ -627,42 +653,50 @@ main :: proc() {
     // ...#..
     // """
 
+    input := """
+    ..........
+    .|.F..|...
+    ..|....-..
+    ...L.F-..J
+    L...#...-.
+    .....-...|
+    ..7#L..|..
+    |.........
+    ..||..-.-.
+    ..........
+    """
+
     // input := """
-    // ..........
-    // .|.F..|...
-    // ..|....-..
-    // ...L.F-..J
-    // L...#...-.
-    // .....-...|
-    // ..7#L..|..
-    // |.........
-    // ..||..-.-.
-    // ..........
+    // F----7
+    // |....|
+    // |.LJ.|
+    // |....|
+    // L....J
     // """
 
     solver := solver_from_string(input)
     defer solver_destroy(solver)
 
-    fmt.println("Initial")
-    solver_print(solver)
+    // fmt.println("Initial")
+    // solver_print(solver)
 
     solver_collapse(&solver)
-    fmt.println("Collapsed")
-    solver_print(solver)
+    // fmt.println("Collapsed")
+    // solver_print(solver)
 
     fmt.printfln("Part 1: %v", solver_calculate_print_time(solver))
 
-    for i := 0;; i += 1{
-        fmt.println("Step", i)
-        if solver_step(&solver) {
-            break
-        }
-        // fmt.println("Stepped")
-        // solver_print(solver)
-    }
+    // for i := 0;; i += 1{
+    //     fmt.println("Step", i)
+    //     if solver_step(&solver) {
+    //         break
+    //     }
+    //     // fmt.println("Stepped")
+    //     // solver_print(solver)
+    // }
 
-    solver_print(solver)
-    fmt.printfln("Part 2: %v", solver_calculate_print_time(solver))
+    // solver_print(solver)
+    // fmt.printfln("Part 2: %v", solver_calculate_print_time(solver))
 
     // for y in 0..<solver.height {
     //     for x in 0..<solver.width {
@@ -670,6 +704,97 @@ main :: proc() {
     //     }
     //     fmt.println()
     // }
+
+    // CELL_SIZE :: 15
+    CELL_SIZE :: 100
+
+    assert(sdl.Init({.VIDEO}))
+    window: ^sdl.Window
+    renderer: ^sdl.Renderer
+    w, h := i32(solver.width*CELL_SIZE), i32(solver.height*CELL_SIZE)
+    sdl.CreateWindowAndRenderer("Advent of Code 2026: Day 9", w, h, {}, &window, &renderer)
+    sdl.SetRenderLogicalPresentation(renderer, w, h, .LETTERBOX)
+    defer sdl.DestroyWindow(window)
+    defer sdl.DestroyRenderer(renderer)
+
+    running := true
+    for running {
+        ev: sdl.Event
+        for sdl.PollEvent(&ev) {
+            #partial switch ev.type {
+            case .QUIT: running = false
+            case .KEY_DOWN:
+                #partial switch ev.key.scancode {
+                case .RIGHT: solver_step(&solver)
+                case .LEFT:
+                    snap := solver_backtrack(&solver)
+                    solver.cells[snap.x+snap.y*solver.width].values += {snap.removed}
+                case .SPACE:
+                    solver_step(&solver)
+                    for len(stack) > 0 {
+                        if !solver_apply_constraints(&solver) {
+                            snap := solver_backtrack(&solver)
+                            fmt.printfln("Removing %v at %v,%v was not a valid choice", snap.removed, snap.x, snap.y)
+                        }
+                    }
+                }
+            }
+        }
+
+        sdl.SetRenderDrawColor(renderer, 0, 0, 0, 255)
+        sdl.RenderClear(renderer)
+        for y in 0..<solver.height {
+            for x in 0..<solver.width {
+                cell := solver.cells[x+y*solver.width]
+
+                for dir in cell.domain {
+                    LINE_WIDTH :: 2
+                    rect: sdl.FRect 
+                    switch dir {
+                    case .Up:
+                        rect = {
+                            x = f32(x*CELL_SIZE) + (CELL_SIZE-LINE_WIDTH)/2,
+                            y = f32(y*CELL_SIZE),
+                            w = LINE_WIDTH,
+                            h = CELL_SIZE/2,
+                        }
+                    case .Down:
+                        rect = {
+                            x = f32(x*CELL_SIZE) + (CELL_SIZE-LINE_WIDTH)/2,
+                            y = f32(y*CELL_SIZE) + CELL_SIZE/2,
+                            w = LINE_WIDTH,
+                            h = CELL_SIZE/2,
+                        }
+                    case .Left:
+                        rect = {
+                            x = f32(x*CELL_SIZE),
+                            y = f32(y*CELL_SIZE) + (CELL_SIZE-LINE_WIDTH)/2,
+                            w = CELL_SIZE/2,
+                            h = LINE_WIDTH,
+                        }
+                    case .Right:
+                        rect = {
+                            x = f32(x*CELL_SIZE) + CELL_SIZE/2,
+                            y = f32(y*CELL_SIZE) + (CELL_SIZE-LINE_WIDTH)/2,
+                            w = CELL_SIZE/2,
+                            h = LINE_WIDTH,
+                        }
+                    }
+
+                    if cell.island == -1 {
+                        sdl.SetRenderDrawColor(renderer, 64, 64, 64, 255)
+                    } else {
+                        ISLAND_FACTOR :: 2*math.PI / 10
+                        r, g, b := hsv_to_rgb8(f32(cell.island)*ISLAND_FACTOR, 0.75, 1.0)
+                        sdl.SetRenderDrawColor(renderer, r, g, b, 255)
+                    }
+                    sdl.RenderFillRect(renderer, &rect)
+                }
+            }
+        }
+
+        sdl.RenderPresent(renderer)
+    }
 }
 
 @(test)
